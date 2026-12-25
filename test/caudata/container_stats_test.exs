@@ -117,34 +117,164 @@ defmodule Caudata.ContainerStatsTest do
   end
 
   describe "batch_script/0" do
-    test "reads cgroups directly and preserves docker-stats and cache invariants" do
+    test "reads cgroups in a single awk pass and preserves cache invariants" do
       script = ContainerStats.batch_script()
 
       assert script =~ "caudata-batch-stats"
       assert script =~ "command -v docker"
       assert script =~ "[ -d /sys/fs/cgroup ]"
-      assert script =~ "docker ps -q --no-trunc"
-      assert script =~ "printf '%s %s %s\\n'"
+      assert script =~ "docker ps -q --no-trunc | awk"
       assert script =~ "memory.current"
-      assert script =~ ~s($1 == "inactive_file")
-      assert script =~ ~s($1 == "total_inactive_file")
+      assert script =~ ~s(mp[1] == "inactive_file")
+      assert script =~ ~s(mp[1] == "total_inactive_file")
       assert script =~ "cpu.stat"
       assert script =~ "memory.usage_in_bytes"
-      assert script =~ "$2 ~ /(^|,)cpuacct(,|$)/"
-      assert script =~ "$1 / 1000"
-      assert script =~ "%.0f"
+      assert script =~ "/,cpuacct,/"
+      assert script =~ "cpu_ns / 1000"
       assert script =~ "HostConfig.NetworkMode"
       assert script =~ "/ns/net"
       assert script =~ "PIPE"
-      assert script =~ ~s(trap 'rm -f "$cache"; exit 0' HUP INT TERM PIPE)
-      assert script =~ ~s{case "$cpid" in ""|0|*[!0-9]*) continue ;; esac}
+      assert script =~ ~s(trap 'rm -f "$cache" "$cache_tmp"; exit 0' HUP INT TERM PIPE)
+      assert script =~ "cpid !~ /^[1-9][0-9]*$/"
+      assert script =~ "cid !~ /^[A-Za-z0-9_.-]+$/"
       refute script =~ "exit 141"
-      refute script =~ ~s($1 == "file")
+      refute script =~ ~s(mp[1] == "file")
       refute script =~ "docker stats"
+      refute script =~ ~s($(cat "/sys/fs/cgroup)
 
       {hdr_pos, _} = :binary.match(script, ~s(echo "CTM_HDR:))
-      {for_pos, _} = :binary.match(script, "for cid in")
-      assert hdr_pos < for_pos
+      {ps_pos, _} = :binary.match(script, "docker ps -q --no-trunc | awk")
+      assert hdr_pos < ps_pos
+    end
+
+    test "batch_script/0 parses cgroup v2, cgroup v1, net/dev, and cache lookups without per-container awk/cat" do
+      root = Path.join(System.tmp_dir!(), "caudata_cg_test_#{System.unique_integer([:positive])}")
+      bin_dir = Path.join(root, "bin")
+      cg_v2 = Path.join(root, "sys/fs/cgroup/docker/c2")
+      cg_v1_mem = Path.join(root, "sys/fs/cgroup/memory/docker/c1")
+      cg_v1_cpu = Path.join(root, "sys/fs/cgroup/cpuacct/docker/c1")
+      proc_c2 = Path.join(root, "proc/2222")
+      proc_c1 = Path.join(root, "proc/1111")
+
+      for dir <- [
+            bin_dir,
+            cg_v2,
+            cg_v1_mem,
+            cg_v1_cpu,
+            Path.join(proc_c2, "ns"),
+            Path.join(proc_c1, "ns")
+          ] do
+        File.mkdir_p!(dir)
+      end
+
+      on_exit(fn -> File.rm_rf!(root) end)
+
+      # cgroup v2 container (isolated netns)
+      File.write!(Path.join(proc_c2, "cgroup"), "0::/docker/c2\n")
+      File.write!(Path.join(cg_v2, "memory.current"), "104857600\n")
+      File.write!(Path.join(cg_v2, "memory.stat"), "file 999999\ninactive_file 10485760\n")
+      File.write!(Path.join(cg_v2, "cpu.stat"), "usage_usec 250000\n")
+      File.write!(Path.join(cg_v2, "memory.max"), "536870912\n")
+
+      File.mkdir_p!(Path.join(proc_c2, "net"))
+
+      File.write!(
+        Path.join(proc_c2, "net/dev"),
+        "Inter-|   Receive | Transmit\n face |bytes packets|bytes packets\n  lo: 10 0 0 0 0 0 0 0 20 0 0 0 0 0 0 0\n eth0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0\n"
+      )
+
+      # cgroup v1 container (host network)
+      File.write!(
+        Path.join(proc_c1, "cgroup"),
+        "4:memory:/docker/c1\n3:cpu,cpuacct:/docker/c1\n"
+      )
+
+      File.write!(Path.join(cg_v1_mem, "memory.usage_in_bytes"), "52428800\n")
+
+      File.write!(
+        Path.join(cg_v1_mem, "memory.stat"),
+        "inactive_file 5\ntotal_inactive_file 1048576\n"
+      )
+
+      File.write!(Path.join(cg_v1_mem, "memory.limit_in_bytes"), "18446744073709551615\n")
+      File.write!(Path.join(cg_v1_cpu, "cpuacct.usage"), "500000000\n")
+
+      docker_path = Path.join(bin_dir, "docker")
+
+      File.write!(docker_path, """
+      #!/bin/sh
+      if [ "$1" = "ps" ]; then
+        printf 'cid_v2_abc\\ncid_v1_xyz\\n'
+      elif [ "$1" = "inspect" ]; then
+        if [ "$4" = "cid_v2_abc" ]; then echo "2222 bridge"; else echo "1111 host"; fi
+      fi
+      """)
+
+      File.chmod!(docker_path, 0o755)
+      File.write!(Path.join(root, "proc/uptime"), "123.45 678.90\n")
+
+      script =
+        ContainerStats.batch_script()
+        |> String.replace("/sys/fs/cgroup", Path.join(root, "sys/fs/cgroup"))
+        |> String.replace("/proc/", Path.join(root, "proc") <> "/")
+        |> String.replace("\n  sleep 2\n", "\n  break\n")
+        |> String.replace("rm -f \"$cache\" \"$cache_tmp\"", ": ")
+
+      # Run twice with the same cache path to exercise both cold inspect and warm cache lookup.
+      cache_file = Path.join(root, "ctm.cache")
+      script = String.replace(script, "cache=\"/tmp/.caudata-ctm-$$\"", "cache=\"#{cache_file}\"")
+
+      # First run writes cache, second run preserves cache (without clobbering it with `: > "$cache"`).
+      assert {_, 0} = System.cmd("sh", ["-n", "-c", script])
+
+      env = [{"PATH", bin_dir <> ":" <> (System.get_env("PATH") || "/usr/bin:/bin")}]
+      {out1, 0} = System.cmd("sh", ["-c", script], env: env)
+
+      parsed1 =
+        out1
+        |> String.split("\n", trim: true)
+        |> Enum.map(&ContainerStats.parse_ctm_line/1)
+        |> Enum.reject(&is_nil/1)
+        |> Map.new(&{&1.id, &1})
+
+      assert %{
+               ts_ms: 123_450,
+               mem_bytes: 104_857_600,
+               file_bytes: 10_485_760,
+               cpu_usec: 250_000,
+               mem_max_bytes: 536_870_912,
+               rx_bytes: 1000,
+               tx_bytes: 2000
+             } = parsed1["cid_v2_abc"]
+
+      assert %{
+               ts_ms: 123_450,
+               mem_bytes: 52_428_800,
+               file_bytes: 1_048_576,
+               cpu_usec: 500_000,
+               mem_max_bytes: 0,
+               rx_bytes: 0,
+               tx_bytes: 0
+             } = parsed1["cid_v1_xyz"]
+
+      # Warm cache run must succeed without re-calling docker inspect.
+      warm_script = String.replace(script, ": > \"$cache\"\n", "", global: false)
+
+      File.write!(
+        docker_path,
+        "#!/bin/sh\nif [ \"$1\" = \"ps\" ]; then printf 'cid_v2_abc\\ncid_v1_xyz\\n'; else exit 99; fi\n"
+      )
+
+      {out2, 0} = System.cmd("sh", ["-c", warm_script], env: env)
+
+      parsed2 =
+        out2
+        |> String.split("\n", trim: true)
+        |> Enum.map(&ContainerStats.parse_ctm_line/1)
+        |> Enum.reject(&is_nil/1)
+        |> Map.new(&{&1.id, &1})
+
+      assert parsed2 == parsed1
     end
 
     test "includes sanitized systemd and launchd enabled services and parses CTM lines" do
@@ -163,7 +293,7 @@ defmodule Caudata.ContainerStatsTest do
       refute script =~ "rm -rf"
       refute script =~ "$(id)"
       assert script =~ "systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec"
-      assert script =~ "CTM: systemd:$suid"
+      assert script =~ "CTM: systemd:%s"
       assert script =~ "launchctl list"
       assert script =~ "ps -o pid=,rss=,cputime="
       assert script =~ "CTM: launchd:$llabel"

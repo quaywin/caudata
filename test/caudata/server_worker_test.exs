@@ -2844,4 +2844,132 @@ defmodule Caudata.ServerWorkerTest do
 
     stop_supervised(ServerWorker)
   end
+
+  test "pauses metrics, batch stats, and streams when idle while keeping events and metrics intact, then resumes on set_active(true)" do
+    profile =
+      Profile.new(%{
+        host_pattern: "idle-pause-server",
+        host_name: "10.0.0.96",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.96", 22, _ -> {:ok, :conn_idle} end)
+    |> stub(:open_channel, fn :conn_idle ->
+      :counters.add(chan_counter, 1, 1)
+      n = :counters.get(chan_counter, 1)
+      {:ok, :"idle_ch_#{n}"}
+    end)
+    |> stub(:exec, fn :conn_idle, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") ->
+          send(test_pid, {:opened_list, chan})
+
+        String.contains?(cmd, "docker events") ->
+          send(test_pid, {:opened_events, chan})
+
+        String.contains?(cmd, "METRICS:") ->
+          send(test_pid, {:opened_metrics, chan})
+
+        String.contains?(cmd, "caudata-batch-stats") ->
+          send(test_pid, {:opened_stats, chan, cmd})
+
+        String.contains?(cmd, "docker logs") ->
+          send(test_pid, {:opened_logs, chan})
+
+        true ->
+          :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn :conn_idle, chan ->
+      send(test_pid, {:closed_chan, chan})
+      :ok
+    end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_events: true,
+          enable_metrics: true,
+          log_debounce_delay: 0,
+          stats_debounce_delay: 0}}
+      )
+
+    assert_receive {:opened_list, list_ch}, 1000
+
+    docker_output =
+      "===DOCKER===\n{\"ID\":\"c_idle_1\",\"Names\":\"app\",\"Image\":\"app:v1\",\"Status\":\"Up 1m\",\"State\":\"running\"}\n===OS===\nLinux\n"
+
+    send(worker_pid, {:ssh_cm, :conn_idle, {:data, list_ch, 0, docker_output}})
+    send(worker_pid, {:ssh_cm, :conn_idle, {:closed, list_ch}})
+
+    assert_receive {:opened_events, events_ch}, 1000
+    assert_receive {:opened_metrics, metrics_ch}, 1000
+    assert_receive {:opened_stats, stats_ch, stats_cmd}, 1000
+    assert stats_cmd =~ "trap 'kill \\$pid 2>/dev/null' EXIT HUP INT TERM"
+    assert_receive {:status_updated, "idle-pause-server", :connected}, 1000
+
+    # Feed metrics sample and start streaming active container
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_idle,
+       {:data, metrics_ch, 0, "METRICS: 20 50 8388608 4194304 104857600 20971520 20 100 50\n"}}
+    )
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "c_idle_1"})
+    assert_receive {:opened_logs, logs_ch}, 1000
+    assert ServerWorker.get_metrics(worker_pid) != nil
+
+    # Mark inactive and trigger idle timeout
+    ServerWorker.set_active(worker_pid, false)
+    Process.sleep(20)
+    assert :sys.get_state(worker_pid).idle_timer != nil
+
+    send(worker_pid, :enter_idle)
+
+    assert_receive {:closed_chan, ^metrics_ch}, 1000
+    assert_receive {:closed_chan, ^stats_ch}, 1000
+    assert_receive {:closed_chan, ^logs_ch}, 1000
+    refute_receive {:closed_chan, ^events_ch}, 100
+
+    paused_state = :sys.get_state(worker_pid)
+    assert paused_state.status == :connected
+    assert paused_state.telemetry_paused == true
+    assert paused_state.events_channel_id == events_ch
+    assert paused_state.metrics_channel_id == nil
+    assert paused_state.container_stats_channel_id == nil
+    # Cached metrics preserved so UI doesn't flash "Connecting...", while delta samples reset
+    assert paused_state.metrics != nil
+    assert paused_state.container_ctm_samples == %{}
+    assert paused_state.container_net_samples == %{}
+
+    # Refresh triggered while paused keeps telemetry paused (no metrics/stats/logs reopened)
+    GenServer.cast(worker_pid, :refresh_containers)
+    assert_receive {:opened_list, list_ch2}, 1000
+    send(worker_pid, {:ssh_cm, :conn_idle, {:data, list_ch2, 0, docker_output}})
+    send(worker_pid, {:ssh_cm, :conn_idle, {:closed, list_ch2}})
+    refute_receive {:opened_metrics, _}, 150
+    refute_receive {:opened_stats, _}, 50
+    refute_receive {:opened_logs, _}, 50
+
+    # Focusing again resumes metrics, stats, and active container log stream
+    ServerWorker.set_active(worker_pid, true)
+    assert_receive {:opened_metrics, _metrics_ch2}, 1000
+    assert_receive {:opened_stats, _stats_ch2, _cmd2}, 1000
+    assert_receive {:opened_logs, _logs_ch2}, 1000
+    refute :sys.get_state(worker_pid).telemetry_paused
+
+    stop_supervised(ServerWorker)
+  end
 end

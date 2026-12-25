@@ -61,9 +61,36 @@ defmodule Caudata.LogStore do
   def get_snapshot_window(server \\ __MODULE__, source_id, limit \\ @default_capacity) do
     tab = resolve_ets_table(server)
 
-    case try_ets_window(tab, source_id, limit) do
-      {:ok, lines, meta} -> {lines, meta}
+    case try_ets_read(tab, &read_ets_window(&1, source_id, limit)) do
+      {:ok, {lines, meta}} -> {lines, meta}
       :error -> GenServer.call(server, {:get_snapshot_window, source_id, limit})
+    end
+  end
+
+  @doc """
+  Reads only entries appended after `after_seq` when `known_gen` matches the
+  stream's current generation and the gap fits within `limit`.
+
+  Returns:
+  - `{:unchanged, meta}` when no new entries arrived (0 entry lookups)
+  - `{:delta, new_entries, meta}` with only the newly appended tail entries
+  - `{:reset, lines, meta}` when the stream was cleared, reordered, or fell outside `limit`
+  """
+  def get_snapshot_delta(
+        server \\ __MODULE__,
+        source_id,
+        after_seq,
+        known_gen,
+        limit \\ @default_capacity
+      ) do
+    tab = resolve_ets_table(server)
+
+    case try_ets_read(tab, &read_ets_delta(&1, source_id, after_seq, known_gen, limit)) do
+      {:ok, result} ->
+        result
+
+      :error ->
+        GenServer.call(server, {:get_snapshot_delta, source_id, after_seq, known_gen, limit})
     end
   end
 
@@ -106,20 +133,17 @@ defmodule Caudata.LogStore do
     end
   end
 
-  defp try_ets_window(tab, source_id, limit) when is_atom(tab) do
+  defp try_ets_read(tab, read_fn) when is_atom(tab) do
     case :ets.info(tab) do
-      :undefined ->
-        :error
-
-      _ ->
-        read_ets_window(tab, source_id, limit)
+      :undefined -> :error
+      _ -> {:ok, read_fn.(tab)}
     end
   end
 
-  defp try_ets_window(tab, source_id, limit) when is_pid(tab) do
+  defp try_ets_read(tab, read_fn) when is_pid(tab) do
     case GenServer.call(tab, :get_table_name) do
       table_name when is_atom(table_name) or is_reference(table_name) ->
-        read_ets_window(table_name, source_id, limit)
+        {:ok, read_fn.(table_name)}
 
       _ ->
         :error
@@ -128,13 +152,87 @@ defmodule Caudata.LogStore do
     _ -> :error
   end
 
+  defp read_ets_delta(tab, source_id, after_seq, known_gen, limit) do
+    case :ets.lookup(tab, {:meta, source_id}) do
+      [] ->
+        empty_meta = %{first_seq: nil, last_seq: nil, gen: nil, size: 0, drop_count: 0}
+
+        if is_nil(after_seq) and is_nil(known_gen) do
+          {:unchanged, empty_meta}
+        else
+          {:reset, [], empty_meta}
+        end
+
+      [{_, %{size: 0} = meta}] ->
+        empty_meta = %{
+          first_seq: nil,
+          last_seq: nil,
+          gen: Map.get(meta, :gen),
+          size: 0,
+          drop_count: meta.drop_count
+        }
+
+        if is_nil(after_seq) and known_gen == Map.get(meta, :gen) do
+          {:unchanged, empty_meta}
+        else
+          {:reset, [], empty_meta}
+        end
+
+      [{_, meta}] when limit <= 0 ->
+        {:reset, [],
+         %{
+           first_seq: nil,
+           last_seq: nil,
+           gen: Map.get(meta, :gen),
+           size: meta.size,
+           drop_count: meta.drop_count
+         }}
+
+      [{_, meta}] ->
+        meta_gen = Map.get(meta, :gen)
+        count = min(limit, meta.size)
+        window_start = max(meta.min_seq, meta.max_seq - count + 1)
+
+        window_meta = %{
+          first_seq: window_start,
+          last_seq: meta.max_seq,
+          gen: meta_gen,
+          size: meta.size,
+          drop_count: meta.drop_count
+        }
+
+        cond do
+          is_integer(after_seq) and not is_nil(known_gen) and known_gen == meta_gen and
+              after_seq == meta.max_seq ->
+            {:unchanged, window_meta}
+
+          is_integer(after_seq) and not is_nil(known_gen) and known_gen == meta_gen and
+            after_seq >= meta.min_seq - 1 and after_seq < meta.max_seq and
+              meta.max_seq - max(meta.min_seq, after_seq + 1) + 1 <= limit ->
+            delta_start = max(meta.min_seq, after_seq + 1)
+            new_entries = read_ets_range(tab, source_id, delta_start, meta.max_seq, meta.size)
+            {:delta, new_entries, window_meta}
+
+          true ->
+            lines = read_ets_range(tab, source_id, window_start, meta.max_seq, meta.size)
+
+            reset_meta = %{
+              window_meta
+              | first_seq: if(lines == [], do: nil, else: window_start)
+            }
+
+            {:reset, lines, reset_meta}
+        end
+    end
+  end
+
   defp read_ets_window(tab, source_id, limit) do
     case :ets.lookup(tab, {:meta, source_id}) do
       [] ->
-        {:ok, [], %{first_seq: nil, last_seq: nil, gen: nil, size: 0, drop_count: 0}}
+        {[], %{first_seq: nil, last_seq: nil, gen: nil, size: 0, drop_count: 0}}
 
       [{_, %{size: 0} = meta}] ->
-        {:ok, [],
+        {[],
          %{
            first_seq: nil,
            last_seq: nil,
@@ -144,7 +242,7 @@ defmodule Caudata.LogStore do
          }}
 
       [{_, meta}] when limit <= 0 ->
-        {:ok, [],
+        {[],
          %{
            first_seq: nil,
            last_seq: nil,
@@ -167,7 +265,7 @@ defmodule Caudata.LogStore do
           drop_count: meta.drop_count
         }
 
-        {:ok, lines, window_meta}
+        {lines, window_meta}
     end
   end
 
@@ -389,15 +487,15 @@ defmodule Caudata.LogStore do
   end
 
   @impl true
-  def handle_call({:get_snapshot, source_id, limit}, _from, state) do
-    {:ok, lines, _meta} = read_ets_window(state.table, source_id, limit)
-    {:reply, lines, state}
+  def handle_call({:get_snapshot_window, source_id, limit}, _from, state) do
+    {lines, meta} = read_ets_window(state.table, source_id, limit)
+    {:reply, {lines, meta}, state}
   end
 
   @impl true
-  def handle_call({:get_snapshot_window, source_id, limit}, _from, state) do
-    {:ok, lines, meta} = read_ets_window(state.table, source_id, limit)
-    {:reply, {lines, meta}, state}
+  def handle_call({:get_snapshot_delta, source_id, after_seq, known_gen, limit}, _from, state) do
+    result = read_ets_delta(state.table, source_id, after_seq, known_gen, limit)
+    {:reply, result, state}
   end
 
   @impl true
@@ -521,14 +619,14 @@ defmodule Caudata.LogStore do
         source_state.max_seq + 1
       end
 
-    if kept_len > 0 do
-      entries =
-        kept_lines
-        |> Enum.with_index(start_seq)
-        |> Enum.map(fn {entry, seq} -> {{{:entry, source_id}, seq}, entry} end)
-
-      :ets.insert(tab, entries)
-    end
+    new_tail_item =
+      if kept_len > 0 do
+        {entries, tail_item} = build_entries_and_tail(kept_lines, source_id, start_seq, [], nil)
+        :ets.insert(tab, entries)
+        tail_item
+      else
+        source_state.tail_item
+      end
 
     new_min_seq =
       cond do
@@ -547,8 +645,6 @@ defmodule Caudata.LogStore do
       else
         nil
       end
-
-    new_tail_item = List.last(kept_lines) || source_state.tail_item
 
     updated = %{
       source_state
@@ -715,6 +811,18 @@ defmodule Caudata.LogStore do
     }
 
     :ets.insert(tab, {{:meta, source_id}, meta})
+  end
+
+  defp build_entries_and_tail([], _source_id, _seq, acc, tail), do: {acc, tail}
+
+  defp build_entries_and_tail([entry | rest], source_id, seq, acc, _tail) do
+    build_entries_and_tail(
+      rest,
+      source_id,
+      seq + 1,
+      [{{{:entry, source_id}, seq}, entry} | acc],
+      entry
+    )
   end
 
   defp read_entry_ts(tab, source_id, seq) do

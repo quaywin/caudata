@@ -190,11 +190,6 @@ defmodule Caudata.SSH.ConnectionPool do
   end
 
   @impl true
-  def handle_call({:release_connection, conn_ref, lease_ref}, from, state) do
-    handle_call({:release_connection, conn_ref, lease_ref, :ok}, from, state)
-  end
-
-  @impl true
   def handle_call({:release_connection, conn_ref, lease_ref, status}, _from, state) do
     state = do_release_lease(state, conn_ref, lease_ref)
 
@@ -777,26 +772,10 @@ defmodule Caudata.SSH.ConnectionPool do
           state = %{state | active_leases: remaining_leases}
 
           if cleanup_monitor and lease.monitor_ref do
-            case Map.get(state.caller_monitors, lease.monitor_ref) do
-              {_pid, [^lease_key]} ->
-                Process.demonitor(lease.monitor_ref, [:flush])
+            caller_monitors =
+              drop_caller_lease(state.caller_monitors, lease.monitor_ref, lease_key)
 
-                {lease.channel_id,
-                 %{state | caller_monitors: Map.delete(state.caller_monitors, lease.monitor_ref)}}
-
-              {pid, keys} ->
-                new_keys = List.delete(keys, lease_key)
-
-                {lease.channel_id,
-                 %{
-                   state
-                   | caller_monitors:
-                       Map.put(state.caller_monitors, lease.monitor_ref, {pid, new_keys})
-                 }}
-
-              nil ->
-                {lease.channel_id, state}
-            end
+            {lease.channel_id, %{state | caller_monitors: caller_monitors}}
           else
             {lease.channel_id, state}
           end
@@ -880,20 +859,47 @@ defmodule Caudata.SSH.ConnectionPool do
   end
 
   defp handle_connection_down(state, conn_ref) do
-    # Clean up leases belonging to this connection
-    remaining_leases =
-      state.active_leases
-      |> Enum.reject(fn {{c, _lref}, _} -> c == conn_ref end)
-      |> Map.new()
+    # Clean up leases belonging to this connection and drop stale caller monitor refs
+    {dropped_leases, remaining_leases} =
+      Enum.split_with(state.active_leases, fn {{c, _lref}, _} -> c == conn_ref end)
 
-    new_connections = Map.delete(state.connections, conn_ref)
-    new_order = List.delete(state.conn_order, conn_ref)
+    caller_monitors = cleanup_caller_monitors(state.caller_monitors, dropped_leases)
 
     %{
       state
-      | active_leases: remaining_leases,
-        connections: new_connections,
-        conn_order: new_order
+      | active_leases: Map.new(remaining_leases),
+        caller_monitors: caller_monitors,
+        connections: Map.delete(state.connections, conn_ref),
+        conn_order: List.delete(state.conn_order, conn_ref)
     }
+  end
+
+  defp cleanup_caller_monitors(caller_monitors, dropped_leases) do
+    Enum.reduce(dropped_leases, caller_monitors, fn {lease_key, lease}, monitors ->
+      drop_caller_lease(monitors, lease.monitor_ref, lease_key)
+    end)
+  end
+
+  defp drop_caller_lease(monitors, nil, _lease_key), do: monitors
+
+  defp drop_caller_lease(monitors, monitor_ref, lease_key) do
+    case Map.get(monitors, monitor_ref) do
+      {_pid, [^lease_key]} ->
+        Process.demonitor(monitor_ref, [:flush])
+        Map.delete(monitors, monitor_ref)
+
+      {pid, keys} ->
+        case List.delete(keys, lease_key) do
+          [] ->
+            Process.demonitor(monitor_ref, [:flush])
+            Map.delete(monitors, monitor_ref)
+
+          new_keys ->
+            Map.put(monitors, monitor_ref, {pid, new_keys})
+        end
+
+      nil ->
+        monitors
+    end
   end
 end

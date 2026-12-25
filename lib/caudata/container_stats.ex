@@ -52,9 +52,10 @@ defmodule Caudata.ContainerStats do
     command -v launchctl >/dev/null 2>&1 && [ -n "$launchd_labels" ] && has_launchd=1
     [ "$has_docker" = "0" ] && [ "$has_systemd" = "0" ] && [ "$has_launchd" = "0" ] && exit 0
     cache="/tmp/.caudata-ctm-$$"
+    cache_tmp="$cache.tmp"
     : > "$cache"
-    trap 'rm -f "$cache"' EXIT
-    trap 'rm -f "$cache"; exit 0' HUP INT TERM PIPE
+    trap 'rm -f "$cache" "$cache_tmp"' EXIT
+    trap 'rm -f "$cache" "$cache_tmp"; exit 0' HUP INT TERM PIPE
     ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
     case "$ncpu" in ""|*[!0-9]*) ncpu=1 ;; esac
     memtotal=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
@@ -62,84 +63,216 @@ defmodule Caudata.ContainerStats do
       memtotal=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.0f", $1 / 1024}')
     fi
     case "$memtotal" in ""|*[!0-9]*) memtotal=0 ;; esac
+    # Check host netns once.
     h_ns=$(readlink /proc/1/ns/net 2>/dev/null || readlink /proc/$$/ns/net 2>/dev/null)
 
     while true; do
       echo "CTM_HDR: $memtotal $ncpu"
-      if [ -r /proc/uptime ]; then
-        ts=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null)
-      else
-        ts=$(date +%s 2>/dev/null | awk '{printf "%.0f", $1 * 1000}')
-      fi
-      case "$ts" in ""|*[!0-9]*) ts=0 ;; esac
+      ts_fallback=$(date +%s 2>/dev/null)
+      case "$ts_fallback" in ""|*[!0-9]*) ts_fallback=0 ;; *) ts_fallback=$((ts_fallback * 1000)) ;; esac
+      ts="$ts_fallback"
       if [ "$has_docker" = "1" ]; then
-        resolved=""
-        for cid in $(docker ps -q --no-trunc); do
-          set -- $(awk -v id="$cid" '$1 == id {print $2, $3; exit}' "$cache" 2>/dev/null)
-          cpid=$1
-          hnet=$2
-          if [ -z "$cpid" ] || [ ! -d "/proc/$cpid" ]; then
-            set -- $(docker inspect -f '{{.State.Pid}} {{.HostConfig.NetworkMode}}' "$cid" 2>/dev/null)
-            cpid=$1
-            if [ "$2" = "host" ]; then hnet=1; else hnet=0; fi
-          fi
-          case "$hnet" in 1) ;; *) hnet=0 ;; esac
-          case "$cpid" in ""|0|*[!0-9]*) continue ;; esac
-          resolved="$resolved $cid $cpid $hnet"
+        rm -f "$cache_tmp"
+        docker ps -q --no-trunc | awk -v cache="$cache" -v cache_out="$cache_tmp" -v h_ns="$h_ns" -v ts_fb="$ts_fallback" '
+          function read1(f,   v) {
+            v = ""
+            if ((getline v < f) <= 0) v = ""
+            close(f)
+            return v
+          }
+          function digits_or_zero(s) {
+            return (s ~ /^[0-9]+$/ ? s : "0")
+          }
+          BEGIN {
+            q = sprintf("%c", 39)
+            while ((getline cline < cache) > 0) {
+              n = split(cline, ca, " ")
+              if (n >= 3 && ca[1] != "") {
+                cpid_map[ca[1]] = ca[2]
+                hnet_map[ca[1]] = ca[3]
+              }
+            }
+            close(cache)
+            up = read1("/proc/uptime")
+            if (up != "") {
+              split(up, ua, " ")
+              ts = sprintf("%.0f", ua[1] * 1000)
+            } else {
+              ts = ts_fb
+            }
+          }
+          {
+            cid = $1
+            if (cid !~ /^[A-Za-z0-9_.-]+$/) next
+            cpid = cpid_map[cid]
+            hnet = hnet_map[cid]
+            cg_file = (cpid ~ /^[1-9][0-9]*$/ ? "/proc/" cpid "/cgroup" : "")
+            cg_first = (cg_file != "" ? read1(cg_file) : "")
 
-          cg2=$(awk -F: '$1 == "0" {print $3; exit}' "/proc/$cpid/cgroup" 2>/dev/null)
-          mem=""; file=""; cpu=""; memmax=""
-          if [ -n "$cg2" ] && [ -r "/sys/fs/cgroup$cg2/memory.current" ]; then
-            mem=$(cat "/sys/fs/cgroup$cg2/memory.current" 2>/dev/null)
-            file=$(awk '$1 == "inactive_file" {print $2; exit}' "/sys/fs/cgroup$cg2/memory.stat" 2>/dev/null)
-            cpu=$(awk '$1 == "usage_usec" {print $2; exit}' "/sys/fs/cgroup$cg2/cpu.stat" 2>/dev/null)
-            memmax=$(cat "/sys/fs/cgroup$cg2/memory.max" 2>/dev/null)
-          fi
-          if [ -z "$mem" ]; then
-            cm=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3; exit}' "/proc/$cpid/cgroup" 2>/dev/null)
-            if [ -n "$cm" ] && [ -r "/sys/fs/cgroup/memory$cm/memory.usage_in_bytes" ]; then
-              mem=$(cat "/sys/fs/cgroup/memory$cm/memory.usage_in_bytes" 2>/dev/null)
-              file=$(awk '$1 == "total_inactive_file" {t=$2} $1 == "inactive_file" {i=$2} END {print (t != "" ? t : i+0)}' "/sys/fs/cgroup/memory$cm/memory.stat" 2>/dev/null)
-              memmax=$(cat "/sys/fs/cgroup/memory$cm/memory.limit_in_bytes" 2>/dev/null)
-            fi
-          fi
-          if [ -z "$cpu" ]; then
-            cc=$(awk -F: '$2 ~ /(^|,)cpuacct(,|$)/ {print $3; exit}' "/proc/$cpid/cgroup" 2>/dev/null)
-            [ -n "$cc" ] || cc="$cg2"
-            if [ -n "$cc" ] && [ -r "/sys/fs/cgroup/cpuacct$cc/cpuacct.usage" ]; then
-              cpu=$(awk '{printf "%.0f", $1 / 1000}' "/sys/fs/cgroup/cpuacct$cc/cpuacct.usage" 2>/dev/null)
-            fi
-          fi
-          case "$memmax" in ""|"max") memmax=0 ;; esac
-          case "$mem" in ""|*[!0-9]*) mem=0 ;; esac
-          case "$file" in ""|*[!0-9]*) file=0 ;; esac
-          case "$cpu" in ""|*[!0-9]*) cpu=0 ;; esac
-          case "$memmax" in *[!0-9]*) memmax=0 ;; esac
+            if (cg_first == "") {
+              cmd = "docker inspect -f " q "{{.State.Pid}} {{.HostConfig.NetworkMode}}" q " " q cid q " 2>/dev/null"
+              iline = ""
+              if ((cmd | getline iline) <= 0) iline = ""
+              close(cmd)
+              split(iline, ia, " ")
+              cpid = ia[1]
+              if (cpid !~ /^[1-9][0-9]*$/) next
+              if (ia[2] == "host") {
+                hnet = "1"
+              } else {
+                hnet = "0"
+                if (h_ns != "") {
+                  rcmd = "readlink /proc/" cpid "/ns/net 2>/dev/null"
+                  c_ns = ""
+                  if ((rcmd | getline c_ns) <= 0) c_ns = ""
+                  close(rcmd)
+                  if (c_ns != "" && c_ns == h_ns) hnet = "2"
+                }
+              }
+            }
+            if (hnet != "1" && hnet != "2") hnet = "0"
+            printf "%s %s %s\\n", cid, cpid, hnet > cache_out
 
-          rx=0; tx=0
-          if [ "$hnet" != "1" ] && [ -r "/proc/$cpid/net/dev" ]; then
-            c_ns=$(readlink "/proc/$cpid/ns/net" 2>/dev/null)
-            if [ -z "$c_ns" ] || [ -z "$h_ns" ] || [ "$c_ns" != "$h_ns" ]; then
-              set -- $(awk '/:/ && $1 !~ /^(lo|docker|veth|br-)/ { sub(/.*:/, ""); rx += $1; tx += $9 } END { printf "%d %d", rx, tx }' "/proc/$cpid/net/dev" 2>/dev/null)
-              rx=${1:-0}
-              tx=${2:-0}
-            fi
-          fi
+            cg2 = ""; cm = ""; cc = ""
+            cg_file = "/proc/" cpid "/cgroup"
+            while ((getline l < cg_file) > 0) {
+              c1 = index(l, ":")
+              if (c1 == 0) continue
+              rest = substr(l, c1 + 1)
+              c2 = index(rest, ":")
+              if (c2 == 0) continue
+              chid = substr(l, 1, c1 - 1)
+              cctrl = substr(rest, 1, c2 - 1)
+              cpath = substr(rest, c2 + 1)
+              if (chid == "0" && cg2 == "") cg2 = cpath
+              if (("," cctrl ",") ~ /,memory,/ && cm == "") cm = cpath
+              if (("," cctrl ",") ~ /,cpuacct,/ && cc == "") cc = cpath
+            }
+            close(cg_file)
 
-          echo "CTM: $cid $cpid $ts $mem $file $cpu $memmax $rx $tx"
-        done
-        if [ -n "$resolved" ]; then
-          printf '%s %s %s\\n' $resolved > "$cache" 2>/dev/null
+            mem = ""; file = ""; cpu = ""; memmax = ""
+            if (cg2 != "") {
+              v2_mem = read1("/sys/fs/cgroup" cg2 "/memory.current")
+              if (v2_mem != "") {
+                mem = v2_mem
+                mf = "/sys/fs/cgroup" cg2 "/memory.stat"
+                while ((getline l < mf) > 0) {
+                  split(l, mp, " ")
+                  if (mp[1] == "inactive_file") { file = mp[2]; break }
+                }
+                close(mf)
+                cf = "/sys/fs/cgroup" cg2 "/cpu.stat"
+                while ((getline l < cf) > 0) {
+                  split(l, cp, " ")
+                  if (cp[1] == "usage_usec") { cpu = cp[2]; break }
+                }
+                close(cf)
+                memmax = read1("/sys/fs/cgroup" cg2 "/memory.max")
+              }
+            }
+
+            if (mem == "" && cm != "") {
+              v1_mem = read1("/sys/fs/cgroup/memory" cm "/memory.usage_in_bytes")
+              if (v1_mem != "") {
+                mem = v1_mem
+                t_if = ""; i_if = ""
+                mf = "/sys/fs/cgroup/memory" cm "/memory.stat"
+                while ((getline l < mf) > 0) {
+                  split(l, mp, " ")
+                  if (mp[1] == "total_inactive_file") t_if = mp[2]
+                  else if (mp[1] == "inactive_file") i_if = mp[2]
+                }
+                close(mf)
+                file = (t_if != "" ? t_if : i_if)
+                memmax = read1("/sys/fs/cgroup/memory" cm "/memory.limit_in_bytes")
+              }
+            }
+
+            if (cpu == "") {
+              cc_use = (cc != "" ? cc : cg2)
+              if (cc_use != "") {
+                cpu_ns = read1("/sys/fs/cgroup/cpuacct" cc_use "/cpuacct.usage")
+                if (cpu_ns ~ /^[0-9]+$/) cpu = sprintf("%.0f", cpu_ns / 1000)
+              }
+            }
+
+            if (memmax == "max") memmax = "0"
+            mem = digits_or_zero(mem)
+            file = digits_or_zero(file)
+            cpu = digits_or_zero(cpu)
+            memmax = digits_or_zero(memmax)
+
+            rx = 0; tx = 0
+            if (hnet == "0") {
+              nf = "/proc/" cpid "/net/dev"
+              while ((getline l < nf) > 0) {
+                col = index(l, ":")
+                if (col == 0) continue
+                iface = substr(l, 1, col - 1)
+                gsub(/^[ \\t]+/, "", iface)
+                if (iface == "" || iface ~ /^(lo|docker|veth|br-)/) continue
+                nrest = substr(l, col + 1)
+                sub(/^[ \\t]+/, "", nrest)
+                split(nrest, np, /[ \\t]+/)
+                if (np[1] ~ /^[0-9]+$/) rx += np[1] + 0
+                if (np[9] ~ /^[0-9]+$/) tx += np[9] + 0
+              }
+              close(nf)
+            }
+
+            printf "CTM: %s %s %s %s %s %s %s %.0f %.0f\\n", cid, cpid, ts, mem, file, cpu, memmax, rx, tx
+          }
+          END { close(cache_out) }
+        '
+        if [ -f "$cache_tmp" ]; then
+          mv -f "$cache_tmp" "$cache" 2>/dev/null
         else
           : > "$cache"
         fi
       fi
 
       if [ "$has_systemd" = "1" ]; then
-        systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec --no-pager $systemd_units 2>/dev/null | awk -F= '
-          function emit() {
+        if [ -r /proc/uptime ]; then
+          ts=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null)
+          case "$ts" in ""|*[!0-9]*) ts="$ts_fallback" ;; esac
+        fi
+        systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec --no-pager $systemd_units 2>/dev/null | awk -F= -v ts="$ts" '
+          function read1(f,   v) {
+            v = ""
+            if ((getline v < f) <= 0) v = ""
+            close(f)
+            return v
+          }
+          function digits_or_zero(s) {
+            return (s ~ /^[0-9]+$/ ? s : "0")
+          }
+          function emit(   smem, sfile, scpu_u, smax, mf, cf, l, p) {
             if (id != "" && act == "active") {
-              print id, (cg != "" ? cg : "-"), (mc ~ /^[0-9]+$/ ? mc : "0"), (mm ~ /^[0-9]+$/ ? mm : "0"), (cn ~ /^[0-9]+$/ ? cn : "0")
+              smem = digits_or_zero(mc)
+              smax = digits_or_zero(mm)
+              sfile = "0"
+              scpu_u = (cn ~ /^[0-9]+$/ ? sprintf("%.0f", cn / 1000) : "0")
+              if (cg != "") {
+                cg_mem = read1("/sys/fs/cgroup" cg "/memory.current")
+                if (cg_mem != "") {
+                  smem = digits_or_zero(cg_mem)
+                  mf = "/sys/fs/cgroup" cg "/memory.stat"
+                  while ((getline l < mf) > 0) {
+                    split(l, p, " ")
+                    if (p[1] == "inactive_file") { sfile = digits_or_zero(p[2]); break }
+                  }
+                  close(mf)
+                  cf = "/sys/fs/cgroup" cg "/cpu.stat"
+                  while ((getline l < cf) > 0) {
+                    split(l, p, " ")
+                    if (p[1] == "usage_usec") { scpu_u = digits_or_zero(p[2]); break }
+                  }
+                  close(cf)
+                }
+              }
+              if (smem != "0") {
+                printf "CTM: systemd:%s 0 %s %s %s %s %s 0 0\\n", id, ts, smem, sfile, scpu_u, smax
+              }
             }
             id=""; act=""; cg=""; mc=""; mm=""; cn=""
           }
@@ -151,25 +284,7 @@ defmodule Caudata.ContainerStats do
           $1 == "MemoryMax" { mm = substr($0, 11) }
           $1 == "CPUUsageNSec" { cn = substr($0, 14) }
           END { emit() }
-        ' | while read -r suid scg smem smax scpu; do
-          [ -n "$suid" ] || continue
-          sfile=0
-          scpu_u=0
-          if [ "$scg" != "-" ] && [ -r "/sys/fs/cgroup$scg/memory.current" ]; then
-            smem=$(cat "/sys/fs/cgroup$scg/memory.current" 2>/dev/null)
-            sfile=$(awk '$1 == "inactive_file" {print $2; exit}' "/sys/fs/cgroup$scg/memory.stat" 2>/dev/null)
-            scpu_u=$(awk '$1 == "usage_usec" {print $2; exit}' "/sys/fs/cgroup$scg/cpu.stat" 2>/dev/null)
-          else
-            case "$scpu" in ""|*[!0-9]*) scpu_u=0 ;; *) scpu_u=$((scpu / 1000)) ;; esac
-          fi
-          case "$smem" in ""|*[!0-9]*) smem=0 ;; esac
-          case "$sfile" in ""|*[!0-9]*) sfile=0 ;; esac
-          case "$scpu_u" in ""|*[!0-9]*) scpu_u=0 ;; esac
-          case "$smax" in ""|*[!0-9]*) smax=0 ;; esac
-          if [ "$smem" -gt 0 ] 2>/dev/null; then
-            echo "CTM: systemd:$suid 0 $ts $smem $sfile $scpu_u $smax 0 0"
-          fi
-        done
+        '
       fi
 
       if [ "$has_launchd" = "1" ]; then

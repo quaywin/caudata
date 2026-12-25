@@ -29,7 +29,13 @@ defmodule Caudata.Application do
 
     try do
       :logger.add_handler(:caudata_file_log, :logger_std_h, %{
-        config: %{type: :file, file: String.to_charlist(log_file)},
+        config: %{
+          type: :file,
+          file: String.to_charlist(log_file),
+          max_no_bytes: 5_242_880,
+          max_no_files: 5,
+          compress_on_rotate: true
+        },
         level: :info
       })
     catch

@@ -394,6 +394,7 @@ defmodule Caudata.UI.App do
 
         Enum.each(now, fn profile ->
           ViewHelper.start_worker_if_needed(profile)
+          sync_worker_active(profile.id, profile.id == state.selected_profile_id)
         end)
 
         if rest != [] do
@@ -445,6 +446,10 @@ defmodule Caudata.UI.App do
               drop_counts: Map.merge(state.drop_counts, drops)
           }
           |> maybe_auto_select_container()
+
+        Enum.each(profiles, fn p ->
+          sync_worker_active(p.id, p.id == new_state.selected_profile_id)
+        end)
 
         noreply(state, new_state)
 
@@ -513,15 +518,56 @@ defmodule Caudata.UI.App do
               end
 
             if Process.whereis(Caudata.LogStore) do
-              {fetched_logs, win_meta} =
-                Caudata.LogStore.get_snapshot_window(
-                  Caudata.LogStore,
-                  source_id,
-                  state.logs_fetch_limit
-                )
+              prev_last_seq = Map.get(state, :logs_last_seq)
+              prev_gen = Map.get(state, :logs_stream_gen)
 
-              {fetched_logs, win_meta.first_seq, win_meta.last_seq, win_meta.gen,
-               window_count(win_meta), false}
+              can_delta? =
+                not state.loading_history and
+                  selected_container_id == state.selected_container_id and
+                  is_integer(prev_last_seq) and not is_nil(prev_gen) and state.logs != [] and
+                  Map.get(state, :logs_count, -1) ==
+                    window_count(%{
+                      first_seq: Map.get(state, :logs_first_seq),
+                      last_seq: prev_last_seq
+                    })
+
+              if can_delta? do
+                case Caudata.LogStore.get_snapshot_delta(
+                       Caudata.LogStore,
+                       source_id,
+                       prev_last_seq,
+                       prev_gen,
+                       state.logs_fetch_limit
+                     ) do
+                  {:unchanged, _win_meta} ->
+                    {state.logs, Map.get(state, :logs_first_seq), prev_last_seq, prev_gen,
+                     Map.get(state, :logs_count, 0), false}
+
+                  {:delta, new_entries, win_meta} ->
+                    target_count = window_count(win_meta)
+                    combined_len = Map.get(state, :logs_count, 0) + length(new_entries)
+                    drop = max(0, combined_len - target_count)
+                    base = if drop > 0, do: Enum.drop(state.logs, drop), else: state.logs
+                    merged = base ++ new_entries
+
+                    {merged, win_meta.first_seq, win_meta.last_seq, win_meta.gen, target_count,
+                     false}
+
+                  {:reset, fetched_logs, win_meta} ->
+                    {fetched_logs, win_meta.first_seq, win_meta.last_seq, win_meta.gen,
+                     window_count(win_meta), false}
+                end
+              else
+                {fetched_logs, win_meta} =
+                  Caudata.LogStore.get_snapshot_window(
+                    Caudata.LogStore,
+                    source_id,
+                    state.logs_fetch_limit
+                  )
+
+                {fetched_logs, win_meta.first_seq, win_meta.last_seq, win_meta.gen,
+                 window_count(win_meta), false}
+              end
             else
               {state.logs, Map.get(state, :logs_first_seq), Map.get(state, :logs_last_seq),
                Map.get(state, :logs_stream_gen), Map.get(state, :logs_count, 0), false}
@@ -994,6 +1040,14 @@ defmodule Caudata.UI.App do
   end
 
   defp adjust_log_subscription(old_state, new_state) do
+    old_profile = if old_state, do: Map.get(old_state, :selected_profile_id), else: nil
+    new_profile = Map.get(new_state, :selected_profile_id)
+
+    if old_profile != new_profile do
+      if old_profile, do: sync_worker_active(old_profile, false)
+      if new_profile, do: sync_worker_active(new_profile, true)
+    end
+
     old_source = if old_state, do: current_source_id(old_state), else: nil
     new_source = current_source_id(new_state)
 
@@ -1046,6 +1100,15 @@ defmodule Caudata.UI.App do
       end
     else
       state
+    end
+  end
+
+  defp sync_worker_active(profile_id, active?) do
+    if Process.whereis(Caudata.ServerRegistry) do
+      case Caudata.ServerSupervisor.lookup_worker(profile_id) do
+        {:ok, pid} -> Caudata.ServerWorker.set_active(pid, active?)
+        _ -> :ok
+      end
     end
   end
 

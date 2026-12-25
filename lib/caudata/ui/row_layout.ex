@@ -53,8 +53,10 @@ defmodule Caudata.UI.RowLayout do
       cache_key =
         Keyword.get(opts, :cache_key) || default_cache_key(lines, count || length(lines), w)
 
+      seq_range = Keyword.get(opts, :seq_range)
+
       Cache.fetch_latest(:row_layout_cache, {:layout, cache_key, w, true}, fn ->
-        build_wrapped(lines, count, w)
+        build_or_extend_wrapped(lines, count, w, seq_range)
       end)
     end
   end
@@ -119,6 +121,68 @@ defmodule Caudata.UI.RowLayout do
   def line_row_count(_other, _width), do: 1
 
   # ── Private Helpers ─────────────────────────────────────────────────
+
+  defp build_or_extend_wrapped(lines, count_hint, w, {first_seq, last_seq, scope})
+       when is_integer(first_seq) and is_integer(last_seq) and last_seq >= first_seq do
+    expected_count = last_seq - first_seq + 1
+
+    layout =
+      case Process.get(:row_layout_seq_cache) do
+        {{^scope, ^w}, prev_first, prev_last, %__MODULE__{starts: prev_starts} = prev}
+        when is_tuple(prev_starts) and first_seq >= prev_first and first_seq <= prev_last + 1 and
+               last_seq > prev_last and prev_last - prev_first + 1 == prev.count ->
+          extend_wrapped(prev, first_seq - prev_first, last_seq - prev_last, lines, w)
+
+        _ ->
+          build_wrapped(lines, count_hint || expected_count, w)
+      end
+
+    if layout.count == expected_count do
+      Process.put(:row_layout_seq_cache, {{scope, w}, first_seq, last_seq, layout})
+    else
+      Process.delete(:row_layout_seq_cache)
+    end
+
+    layout
+  end
+
+  defp build_or_extend_wrapped(lines, count_hint, w, _seq_range) do
+    Process.delete(:row_layout_seq_cache)
+    build_wrapped(lines, count_hint, w)
+  end
+
+  defp extend_wrapped(%__MODULE__{starts: prev_starts, count: prev_count}, drop, delta, lines, w) do
+    keep_old = prev_count - drop
+    base = elem(prev_starts, drop)
+
+    {rev_starts, sum} =
+      if keep_old > 0 do
+        Enum.reduce((drop + 1)..prev_count, {[0], 0}, fn i, {acc, _sum} ->
+          val = elem(prev_starts, i) - base
+          {[val | acc], val}
+        end)
+      else
+        {[0], 0}
+      end
+
+    tail_lines = Enum.take(lines, -delta)
+
+    {final_rev_starts, total} =
+      Enum.reduce(tail_lines, {rev_starts, sum}, fn line, {acc, cur_sum} ->
+        next = cur_sum + line_row_count(line, w)
+        {[next | acc], next}
+      end)
+
+    starts = final_rev_starts |> Enum.reverse() |> List.to_tuple()
+
+    %__MODULE__{
+      starts: starts,
+      total_rows: total,
+      count: tuple_size(starts) - 1,
+      width: w,
+      wrap: true
+    }
+  end
 
   defp build_wrapped(lines, count_hint, w) do
     {rev_starts, total} =

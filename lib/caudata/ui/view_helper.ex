@@ -575,18 +575,29 @@ defmodule Caudata.UI.ViewHelper do
     w = wrap_width || get_logs_inner_width(state)
     wrap? = logs_wrap?(state)
 
+    cache_tag = wrap_cache_tag(state)
+
     cache_key =
-      case wrap_cache_tag(state) do
+      case cache_tag do
         nil -> nil
         tag -> {:tag, tag}
       end
 
-    opts =
-      if total_count != nil do
-        [wrap: wrap?, count: total_count, cache_key: cache_key]
-      else
-        [wrap: wrap?, cache_key: cache_key]
+    seq_range =
+      case cache_tag do
+        {first_seq, last_seq, "", :all, source_scope} ->
+          if not is_nil(Map.get(state, :selected_container_id)) do
+            {first_seq, last_seq, source_scope}
+          end
+
+        _ ->
+          nil
       end
+
+    opts =
+      [wrap: wrap?, cache_key: cache_key]
+      |> then(fn o -> if total_count != nil, do: Keyword.put(o, :count, total_count), else: o end)
+      |> then(fn o -> if seq_range != nil, do: Keyword.put(o, :seq_range, seq_range), else: o end)
 
     RowLayout.build(displayed_logs, w, opts)
   end

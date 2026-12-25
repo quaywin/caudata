@@ -251,6 +251,87 @@ defmodule Caudata.LogStoreTest do
     assert stats.drop_count == 2
   end
 
+  test "get_snapshot_delta returns :unchanged, :delta, and :reset accurately" do
+    # Empty missing source
+    assert {:unchanged, %{size: 0, last_seq: nil}} =
+             LogStore.get_snapshot_delta(TestLogStore, "source_delta", nil, nil, 5)
+
+    LogStore.append_logs(TestLogStore, "source_delta", ["l0", "l1", "l2"])
+    _ = LogStore.get_stats(TestLogStore, "source_delta")
+
+    {initial, meta0} = LogStore.get_snapshot_window(TestLogStore, "source_delta", 5)
+    assert Enum.map(initial, & &1.message) == ["l0", "l1", "l2"]
+
+    # No new lines -> :unchanged
+    assert {:unchanged, ^meta0} =
+             LogStore.get_snapshot_delta(
+               TestLogStore,
+               "source_delta",
+               meta0.last_seq,
+               meta0.gen,
+               5
+             )
+
+    # Append 2 lines -> :delta with strictly those 2 entries
+    LogStore.append_logs(TestLogStore, "source_delta", ["l3", "l4"])
+    _ = LogStore.get_stats(TestLogStore, "source_delta")
+
+    assert {:delta, delta1, meta1} =
+             LogStore.get_snapshot_delta(
+               TestLogStore,
+               "source_delta",
+               meta0.last_seq,
+               meta0.gen,
+               5
+             )
+
+    assert Enum.map(delta1, & &1.message) == ["l3", "l4"]
+    assert meta1.first_seq == 0
+    assert meta1.last_seq == 4
+    assert meta1.gen == meta0.gen
+
+    # Append 2 more lines exceeding capacity 5 -> :delta with updated first_seq
+    LogStore.append_logs(TestLogStore, "source_delta", ["l5", "l6"])
+    _ = LogStore.get_stats(TestLogStore, "source_delta")
+
+    assert {:delta, delta2, meta2} =
+             LogStore.get_snapshot_delta(
+               TestLogStore,
+               "source_delta",
+               meta1.last_seq,
+               meta1.gen,
+               10
+             )
+
+    assert Enum.map(delta2, & &1.message) == ["l5", "l6"]
+    assert meta2.first_seq == 2
+    assert meta2.last_seq == 6
+
+    # Mismatched gen or cleared stream -> :reset
+    assert {:reset, reset_lines, meta3} =
+             LogStore.get_snapshot_delta(TestLogStore, "source_delta", meta2.last_seq, -1, 5)
+
+    assert Enum.map(reset_lines, & &1.message) == ["l2", "l3", "l4", "l5", "l6"]
+    assert meta3.gen == meta2.gen
+
+    # Evicted after_seq -> :reset
+    assert {:reset, reset_lines2, _} =
+             LogStore.get_snapshot_delta(TestLogStore, "source_delta", 0, meta2.gen, 5)
+
+    assert Enum.map(reset_lines2, & &1.message) == ["l2", "l3", "l4", "l5", "l6"]
+
+    LogStore.clear_logs(TestLogStore, "source_delta")
+
+    assert {:reset, [], %{size: 0, last_seq: nil}} =
+             LogStore.get_snapshot_delta(
+               TestLogStore,
+               "source_delta",
+               meta2.last_seq,
+               meta2.gen,
+               5
+             )
+  end
+
   test "get_snapshot_window returns monotonic seq metadata and supports append_prepared_logs" do
     entries = [
       %{timestamp: "2026-08-04T10:00:00Z", stream: :stdout, message: "first"},

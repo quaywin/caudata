@@ -40,6 +40,53 @@ defmodule Caudata.UI.RowLayoutAndSelectionTest do
       assert RowLayout.row_to_log_offset(layout, 1) == {1, 0}
       assert RowLayout.log_to_row_range(layout, 1) == {1, 1}
     end
+
+    test "incremental extend via seq_range matches full rebuild with and without front eviction" do
+      base_lines = [
+        %{message: "short"},
+        %{message: String.duplicate("a", 25)},
+        %{message: "mid"}
+      ]
+
+      scope = {"srv", "c1", 42}
+
+      l1 =
+        RowLayout.build(base_lines, 10,
+          wrap: true,
+          cache_key: {:test_seq, 0, 2},
+          seq_range: {0, 2, scope}
+        )
+
+      assert l1.starts == {0, 1, 4, 5}
+
+      # Append 1 line (no eviction): seq 0..3
+      grown = base_lines ++ [%{message: String.duplicate("b", 40)}]
+
+      l2 =
+        RowLayout.build(grown, 10,
+          wrap: true,
+          cache_key: {:test_seq, 0, 3},
+          seq_range: {0, 3, scope}
+        )
+
+      expected2 = RowLayout.build(grown, 10, wrap: true, cache_key: {:full_2})
+      assert l2.starts == expected2.starts
+      assert l2.total_rows == expected2.total_rows
+
+      # Advance window with front eviction (drop 2 lines, append 1): seq 2..4
+      shifted = Enum.drop(grown, 2) ++ [%{message: String.duplicate("c", 12)}]
+
+      l3 =
+        RowLayout.build(shifted, 10,
+          wrap: true,
+          cache_key: {:test_seq, 2, 4},
+          seq_range: {2, 4, scope}
+        )
+
+      expected3 = RowLayout.build(shifted, 10, wrap: true, cache_key: {:full_3})
+      assert l3.starts == expected3.starts
+      assert l3.total_rows == expected3.total_rows
+    end
   end
 
   describe "LogsSelection" do

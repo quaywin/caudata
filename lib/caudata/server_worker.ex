@@ -9,6 +9,8 @@ defmodule Caudata.ServerWorker do
   @max_auth_failures 5
   @max_active_streams 5
   @health_check_interval 15_000
+  @idle_health_check_interval 30_000
+  @idle_pause_delay 60_000
   @activity_timeout 15_000
   @discovery_timeout 15_000
 
@@ -72,7 +74,10 @@ defmodule Caudata.ServerWorker do
     discovery_timer: nil,
     conn_task_ref: nil,
     conn_task_monitor_ref: nil,
-    auth_failures: 0
+    auth_failures: 0,
+    is_active: true,
+    telemetry_paused: false,
+    idle_timer: nil
   ]
 
   # Client API
@@ -81,6 +86,16 @@ defmodule Caudata.ServerWorker do
     GenServer.start_link(__MODULE__, {profile, opts},
       name: {:via, Registry, {Caudata.ServerRegistry, profile.id}}
     )
+  end
+
+  @doc """
+  Marks whether this server is currently focused by the UI.
+  Inactive servers keep their SSH connection and `docker events` listener open,
+  but pause host metrics, batch container stats, and background log streams after
+  #{div(@idle_pause_delay, 1000)}s idle.
+  """
+  def set_active(pid, active?) when is_boolean(active?) do
+    GenServer.cast(pid, {:set_active, active?})
   end
 
   @doc """
@@ -318,22 +333,43 @@ defmodule Caudata.ServerWorker do
         c -> to_string(c.name)
       end
 
-    new_state = %{
-      state
-      | active_container_id: container_id,
-        active_container_name: active_container_name
-    }
-
-    new_state = cancel_log_stream_timer(new_state)
+    new_state =
+      %{
+        state
+        | active_container_id: container_id,
+          active_container_name: active_container_name,
+          is_active: true
+      }
+      |> cancel_idle_timer()
+      |> cancel_log_stream_timer()
 
     new_state =
-      case maybe_update_container_stats_stream(new_state) do
-        {:ok, next_state} ->
-          next_state
+      if new_state.telemetry_paused and new_state.status == :connected and
+           not is_nil(new_state.conn_ref) do
+        case start_metrics_streaming(%{new_state | telemetry_paused: false}) do
+          {:ok, resumed_state} ->
+            schedule_health_check(resumed_state)
 
-        {:disconnect, next_state, reason} ->
-          {:noreply, disconnected_state} = handle_disconnect(next_state, reason)
-          disconnected_state
+          {:disconnect, disconnected_state, reason} ->
+            {:noreply, next} = handle_disconnect(disconnected_state, reason)
+            next
+        end
+      else
+        %{new_state | telemetry_paused: false}
+      end
+
+    new_state =
+      if new_state.conn_ref do
+        case maybe_update_container_stats_stream(new_state) do
+          {:ok, next_state} ->
+            next_state
+
+          {:disconnect, next_state, reason} ->
+            {:noreply, disconnected_state} = handle_disconnect(next_state, reason)
+            disconnected_state
+        end
+      else
+        new_state
       end
 
     if new_state.log_debounce_delay == 0 do
@@ -343,6 +379,33 @@ defmodule Caudata.ServerWorker do
       timer = Process.send_after(self(), :start_log_streaming, new_state.log_debounce_delay)
       new_state = %{new_state | log_stream_timer: timer}
       {:reply, :ok, new_state}
+    end
+  end
+
+  @impl true
+  def handle_cast({:set_active, true}, state) do
+    state = cancel_idle_timer(%{state | is_active: true})
+
+    if state.telemetry_paused and state.status == :connected and not is_nil(state.conn_ref) do
+      resume_from_idle(%{state | telemetry_paused: false})
+    else
+      {:noreply, %{state | telemetry_paused: false}}
+    end
+  end
+
+  def handle_cast({:set_active, false}, state) do
+    state = %{state | is_active: false}
+
+    cond do
+      state.telemetry_paused ->
+        {:noreply, state}
+
+      state.status == :connected and not is_nil(state.conn_ref) and is_nil(state.idle_timer) ->
+        timer = Process.send_after(self(), :enter_idle, @idle_pause_delay)
+        {:noreply, %{state | idle_timer: timer}}
+
+      true ->
+        {:noreply, state}
     end
   end
 
@@ -521,16 +584,6 @@ defmodule Caudata.ServerWorker do
   end
 
   @impl true
-  def handle_info({:ssh_connect_failed, reason}, state) do
-    if is_nil(state.conn_ref) do
-      Logger.info("Failed to establish SSH connection to #{state.profile.id}: #{inspect(reason)}")
-      handle_connect_failure(clear_conn_task(state), reason)
-    else
-      {:noreply, state}
-    end
-  end
-
-  @impl true
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     cond do
       state.conn_monitor_ref && ref == state.conn_monitor_ref ->
@@ -572,16 +625,6 @@ defmodule Caudata.ServerWorker do
       handle_ssh_connected(conn_ref, clear_conn_task(state))
     else
       Logger.debug("Discarding stale ssh_connected for #{state.profile.id}")
-      state.ssh_client.close(conn_ref)
-      {:noreply, state}
-    end
-  end
-
-  @impl true
-  def handle_info({:ssh_connected, conn_ref}, state) do
-    if state.status == :connecting and is_nil(state.conn_ref) do
-      handle_ssh_connected(conn_ref, clear_conn_task(state))
-    else
       state.ssh_client.close(conn_ref)
       {:noreply, state}
     end
@@ -721,7 +764,8 @@ defmodule Caudata.ServerWorker do
         state = %{
           state
           | list_channel_id: nil,
-            list_buffer: ""
+            list_buffer: "",
+            telemetry_paused: state.telemetry_paused or not state.is_active
         }
 
         containers = parse_discovery_output(raw_buffer)
@@ -752,18 +796,20 @@ defmodule Caudata.ServerWorker do
               end)
 
             all_containers = containers ++ custom_containers
+            state = sync_container_workers(state, all_containers)
 
-            state =
-              state
-              |> sync_container_workers(all_containers)
-              |> resume_active_container_stream(all_containers)
+            if state.telemetry_paused do
+              {:noreply, schedule_health_check(state)}
+            else
+              state = resume_active_container_stream(state, all_containers)
 
-            case maybe_update_container_stats_stream(state) do
-              {:disconnect, state, reason} ->
-                handle_disconnect(state, reason)
+              case maybe_update_container_stats_stream(state) do
+                {:disconnect, state, reason} ->
+                  handle_disconnect(state, reason)
 
-              {:ok, state} ->
-                {:noreply, schedule_health_check(state)}
+                {:ok, state} ->
+                  {:noreply, schedule_health_check(state)}
+              end
             end
         end
 
@@ -868,6 +914,37 @@ defmodule Caudata.ServerWorker do
     state = %{state | log_stream_timer: nil}
     new_state = do_start_log_streaming(state)
     {:noreply, new_state}
+  end
+
+  @impl true
+  def handle_info(:enter_idle, state) do
+    state = %{state | idle_timer: nil}
+
+    if not state.is_active and state.status == :connected and not is_nil(state.conn_ref) do
+      Logger.info("Server #{state.profile.id} idle, pausing telemetry and background streams")
+
+      state =
+        state
+        |> cancel_container_stats_timer()
+        |> cancel_log_stream_timer()
+        |> close_metrics_channel(clear_metrics?: false)
+        |> close_container_stats_channel()
+
+      Enum.each(state.container_pids, fn {_id, pid} ->
+        if Process.alive?(pid), do: Caudata.ContainerWorker.stop_streaming_async(pid)
+      end)
+
+      {:noreply,
+       %{
+         state
+         | telemetry_paused: true,
+           container_ctm_samples: %{},
+           container_net_samples: %{}
+       }
+       |> schedule_health_check()}
+    else
+      {:noreply, state}
+    end
   end
 
   @impl true
@@ -1027,6 +1104,7 @@ defmodule Caudata.ServerWorker do
       |> cancel_log_stream_timer()
       |> cancel_containers_broadcast_timer()
       |> cancel_discovery_timer()
+      |> cancel_idle_timer()
 
     # Demonitor connection if any
     if state.conn_monitor_ref do
@@ -1136,6 +1214,7 @@ defmodule Caudata.ServerWorker do
       |> clear_conn_task()
       |> cancel_health_check()
       |> cancel_discovery_timer()
+      |> cancel_idle_timer()
 
     safe_pool_call(state.pool, :suspend, fn ->
       Caudata.SSH.ConnectionPool.suspend(state.pool)
@@ -1183,6 +1262,7 @@ defmodule Caudata.ServerWorker do
       |> clear_conn_task()
       |> cancel_health_check()
       |> cancel_discovery_timer()
+      |> cancel_idle_timer()
 
     # Stop all container streams asynchronously without blocking on individual worker calls
     Enum.each(state.container_pids, fn {_id, pid} ->
@@ -1222,7 +1302,8 @@ defmodule Caudata.ServerWorker do
          reconnect_delay: next_delay,
          reconnect_timer: timer,
          validation_channels: %{},
-         last_activity_at: nil
+         last_activity_at: nil,
+         telemetry_paused: not state.is_active
      }}
   end
 
@@ -1243,9 +1324,32 @@ defmodule Caudata.ServerWorker do
   end
 
   defp start_monitoring_channels(state) do
-    with {:ok, state} <- start_docker_events_listener(state),
-         {:ok, state} <- start_metrics_streaming(state) do
-      {:ok, state}
+    if state.telemetry_paused do
+      start_docker_events_listener(state)
+    else
+      with {:ok, state} <- start_docker_events_listener(state),
+           {:ok, state} <- start_metrics_streaming(state) do
+        {:ok, state}
+      end
+    end
+  end
+
+  defp resume_from_idle(state) do
+    Logger.info("Server #{state.profile.id} active again, resuming telemetry")
+
+    with {:ok, state} <- start_metrics_streaming(state),
+         {:ok, state} <- maybe_update_container_stats_stream(state) do
+      state =
+        if state.active_container_id do
+          resume_active_container_stream(state, state.containers)
+        else
+          state
+        end
+
+      {:noreply, schedule_health_check(state)}
+    else
+      {:disconnect, state, reason} ->
+        handle_disconnect(state, reason)
     end
   end
 
@@ -1357,12 +1461,16 @@ defmodule Caudata.ServerWorker do
     end
   end
 
-  defp close_metrics_channel(state) do
+  defp close_metrics_channel(state, opts \\ []) do
     if state.metrics_channel_id && state.conn_ref do
       state.ssh_client.close_channel(state.conn_ref, state.metrics_channel_id)
     end
 
-    %{state | metrics_channel_id: nil, metrics_buffer: "", metrics: nil}
+    if Keyword.get(opts, :clear_metrics?, true) do
+      %{state | metrics_channel_id: nil, metrics_buffer: "", metrics: nil}
+    else
+      %{state | metrics_channel_id: nil, metrics_buffer: ""}
+    end
   end
 
   defp start_metrics_streaming(state) do
@@ -1406,15 +1514,18 @@ defmodule Caudata.ServerWorker do
               cpu_pct=$(ps -A -o %cpu 2>/dev/null | awk -v n="$ncpu" '{s+=$1} END {v=s/n; printf "%.0f\\n", (v > 100 ? 100 : v)}')
               cpu_pct=${cpu_pct:-0}
 
-              # macOS RAM
-              page_size=$(vm_stat 2>/dev/null | awk '/page size of/ {print $8}' | tr -d ' bytes)')
-              page_size=${page_size:-16384}
-              active=$(vm_stat 2>/dev/null | awk '/Pages active/ {print $3}' | tr -d '.')
-              wired=$(vm_stat 2>/dev/null | awk '/Pages wired/ {print $4}' | tr -d '.')
-              compressed=$(vm_stat 2>/dev/null | awk '/occupied by compressor/ {print $5}' | tr -d '.')
-              active=${active:-0}
-              wired=${wired:-0}
-              compressed=${compressed:-0}
+              # macOS RAM (single vm_stat invocation)
+              set -- $(vm_stat 2>/dev/null | awk '
+                /page size of/ { ps = $8; gsub(/[ bytes)]/, "", ps) }
+                /Pages active/ { a = $3; gsub(/\./, "", a) }
+                /Pages wired/ { w = $4; gsub(/\./, "", w) }
+                /occupied by compressor/ { c = $5; gsub(/\./, "", c) }
+                END { print (ps > 0 ? ps : 16384), a+0, w+0, c+0 }
+              ')
+              page_size=${1:-16384}
+              active=${2:-0}
+              wired=${3:-0}
+              compressed=${4:-0}
 
               ram_used=$(( (active + wired + compressed) * page_size / 1024 ))
               ram_total=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 ))
@@ -1484,8 +1595,8 @@ defmodule Caudata.ServerWorker do
               tx_diff=$((curr_tx - prev_tx))
               if [ "$rx_diff" -lt 0 ]; then rx_diff=0; fi
               if [ "$tx_diff" -lt 0 ]; then tx_diff=0; fi
-              net_rx_b=$rx_diff
-              net_tx_b=$tx_diff
+              net_rx_b=$((rx_diff / 2))
+              net_tx_b=$((tx_diff / 2))
             else
               net_rx_b=0
               net_tx_b=0
@@ -1493,7 +1604,7 @@ defmodule Caudata.ServerWorker do
             prev_rx=$curr_rx
             prev_tx=$curr_tx
 
-            # Disk - check once every 60 seconds (when disk_counter == 0)
+            # Disk - check once every ~60 seconds (when disk_counter == 0)
             if [ "$disk_counter" -eq 0 ]; then
               if [ "$is_darwin" -eq 1 ]; then
                 target_dir="$HOME"
@@ -1505,11 +1616,11 @@ defmodule Caudata.ServerWorker do
                 disk_info=$curr_disk_info
               fi
             fi
-            disk_counter=$(( (disk_counter + 1) % 60 ))
+            disk_counter=$(( (disk_counter + 1) % 30 ))
 
             echo "METRICS: $cpu_pct $ram_pct $ram_total $ram_used $disk_info $net_rx_b $net_tx_b"
 
-            sleep 1
+            sleep 2
           done
           """
 
@@ -2099,19 +2210,8 @@ defmodule Caudata.ServerWorker do
     %{state | discovery_timer: timer}
   end
 
-  defp cancel_discovery_timer(state) do
-    if state.discovery_timer do
-      Process.cancel_timer(state.discovery_timer)
-
-      receive do
-        :discovery_timeout -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
-    %{state | discovery_timer: nil}
-  end
+  defp cancel_discovery_timer(state),
+    do: cancel_timer(state, :discovery_timer, :discovery_timeout)
 
   defp start_owned_pool(profile, ssh_client, max_channels_per_conn) do
     {:ok, pool_pid} =
@@ -2154,38 +2254,38 @@ defmodule Caudata.ServerWorker do
     end
   end
 
-  defp cancel_reconnect_timer(state) do
-    if state.reconnect_timer do
-      Process.cancel_timer(state.reconnect_timer)
+  defp cancel_reconnect_timer(state), do: cancel_timer(state, :reconnect_timer, :reconnect)
 
-      receive do
-        :reconnect -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
-    %{state | reconnect_timer: nil}
-  end
+  defp cancel_idle_timer(state), do: cancel_timer(state, :idle_timer, :enter_idle)
 
   defp schedule_health_check(state) do
     state = cancel_health_check(state)
-    timer = Process.send_after(self(), :health_check, @health_check_interval)
+
+    interval =
+      if state.telemetry_paused, do: @idle_health_check_interval, else: @health_check_interval
+
+    timer = Process.send_after(self(), :health_check, interval)
     %{state | health_check_timer: timer}
   end
 
-  defp cancel_health_check(state) do
-    if state.health_check_timer do
-      Process.cancel_timer(state.health_check_timer)
+  defp cancel_health_check(state), do: cancel_timer(state, :health_check_timer, :health_check)
 
-      receive do
-        :health_check -> :ok
-      after
-        0 -> :ok
-      end
+  defp cancel_timer(state, field, msg) do
+    case Map.get(state, field) do
+      nil ->
+        state
+
+      timer ->
+        Process.cancel_timer(timer)
+
+        receive do
+          ^msg -> :ok
+        after
+          0 -> :ok
+        end
+
+        Map.put(state, field, nil)
     end
-
-    %{state | health_check_timer: nil}
   end
 
   defp broadcast_status(source_id, status) do
@@ -2384,32 +2484,12 @@ defmodule Caudata.ServerWorker do
   end
 
   defp cancel_containers_broadcast_timer(state) do
-    if state.broadcast_timer do
-      Process.cancel_timer(state.broadcast_timer)
-
-      receive do
-        :flush_containers_broadcast -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
-    %{state | broadcast_timer: nil, containers_dirty: false}
+    state = cancel_timer(state, :broadcast_timer, :flush_containers_broadcast)
+    %{state | containers_dirty: false}
   end
 
-  defp cancel_log_stream_timer(state) do
-    if state.log_stream_timer do
-      Process.cancel_timer(state.log_stream_timer)
-
-      receive do
-        :start_log_streaming -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
-    %{state | log_stream_timer: nil}
-  end
+  defp cancel_log_stream_timer(state),
+    do: cancel_timer(state, :log_stream_timer, :start_log_streaming)
 
   defp do_start_log_streaming(state) do
     if is_nil(state.conn_ref) or is_nil(state.active_container_id) do
@@ -2479,19 +2559,8 @@ defmodule Caudata.ServerWorker do
     }
   end
 
-  defp cancel_container_stats_timer(state) do
-    if state.container_stats_timer do
-      Process.cancel_timer(state.container_stats_timer)
-
-      receive do
-        :start_container_stats -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
-    %{state | container_stats_timer: nil}
-  end
+  defp cancel_container_stats_timer(state),
+    do: cancel_timer(state, :container_stats_timer, :start_container_stats)
 
   defp maybe_update_container_stats_stream(state) do
     state = cancel_container_stats_timer(state)
@@ -2564,7 +2633,7 @@ defmodule Caudata.ServerWorker do
         enabled_services = Map.get(state.profile, :enabled_services) || []
 
         wrapped_cmd =
-          Caudata.Shell.wrap_sudo(
+          Caudata.Shell.wrap_supervised_sudo(
             Caudata.ContainerStats.batch_script(enabled_services),
             state.profile.password
           )

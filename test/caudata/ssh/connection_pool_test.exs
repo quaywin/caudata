@@ -406,4 +406,35 @@ defmodule Caudata.SSH.ConnectionPoolTest do
 
     GenServer.stop(pool)
   end
+
+  test "cleans up caller_monitors when a pooled connection dies", %{profile: profile} do
+    Mock
+    |> expect(:open_channel, fn :conn_drop -> {:ok, :ch_drop} end)
+    |> expect(:close, fn :conn_drop -> :ok end)
+
+    {:ok, pool} =
+      ConnectionPool.start_link(
+        profile: profile,
+        ssh_client: Mock,
+        primary_conn: :conn_drop,
+        max_channels_per_conn: 5
+      )
+
+    {:ok, :conn_drop, :ch_drop} = ConnectionPool.acquire_channel(pool, self())
+    assert map_size(:sys.get_state(pool).caller_monitors) == 1
+
+    # Purge dead connection
+    ConnectionPool.release_connection(
+      pool,
+      :conn_drop,
+      elem(hd(Map.keys(:sys.get_state(pool).active_leases)), 1),
+      :error
+    )
+
+    pool_state = :sys.get_state(pool)
+    assert pool_state.active_leases == %{}
+    assert pool_state.caller_monitors == %{}
+
+    GenServer.stop(pool)
+  end
 end

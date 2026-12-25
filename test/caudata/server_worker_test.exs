@@ -1190,6 +1190,17 @@ defmodule Caudata.ServerWorkerTest do
       assert String.contains?(cmd, "is_darwin")
       :ok
     end)
+    # The batch container-stats collector opens its own channel right after the
+    # metrics one (stats_debounce_delay defaults to 0 in tests); fail it so no
+    # stats stream interferes with the metrics assertions below.
+    |> stub(:open_channel, fn :dummy_conn -> {:ok, :dummy_batch_channel} end)
+    |> stub(:exec, fn :dummy_conn, :dummy_batch_channel, cmd ->
+      if String.contains?(cmd, "caudata-batch-stats") do
+        {:error, :batch_disabled_in_test}
+      else
+        :ok
+      end
+    end)
     |> stub(:close_channel, fn _conn, _chan -> :ok end)
     |> stub(:close, fn _conn -> :ok end)
 
@@ -1323,6 +1334,11 @@ defmodule Caudata.ServerWorkerTest do
     end)
     |> stub(:exec, fn :dummy_conn, _chan_id, cmd ->
       cond do
+        # The batch cgroup collector contains "docker ps"; fail it so these
+        # tests exercise the legacy `docker stats` fallback path.
+        String.contains?(cmd, "caudata-batch-stats") ->
+          {:error, :batch_disabled_in_test}
+
         String.contains?(cmd, "docker ps") ->
           send(test_pid, :opened_list_channel)
           :ok
@@ -1443,6 +1459,11 @@ defmodule Caudata.ServerWorkerTest do
     |> stub(:open_channel, fn :dummy_conn -> {:ok, dummy_stats_channel} end)
     |> stub(:exec, fn :dummy_conn, _chan_id, cmd ->
       cond do
+        # The batch cgroup collector contains "docker ps"; fail it so this
+        # test exercises the legacy `docker stats` fallback path.
+        String.contains?(cmd, "caudata-batch-stats") ->
+          {:error, :batch_disabled_in_test}
+
         String.contains?(cmd, "docker ps") ->
           send(test_pid, :opened_list_channel)
           :ok
@@ -1520,6 +1541,262 @@ defmodule Caudata.ServerWorkerTest do
     assert_receive {:containers_updated, "stats-isolation-server", updated_2}, 1000
     sha_container = Enum.find(updated_2, &(&1.id == full_sha))
     assert sha_container.cpu_text == "42.0%"
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "batch cgroup stats stream updates all running containers with deltas" do
+    profile =
+      Profile.new(%{
+        "id" => "batch-stats-server",
+        "host_name" => "10.0.0.50",
+        "host_pattern" => "batch-stats",
+        "port" => 22,
+        "user" => "root"
+      })
+
+    test_pid = self()
+    full_id1 = String.duplicate("1", 64)
+    full_id2 = String.duplicate("2", 64)
+
+    Mock
+    |> expect(:connect, fn "10.0.0.50", 22, _opts -> {:ok, :dummy_conn} end)
+    |> expect(:open_channel, fn :dummy_conn ->
+      send(test_pid, :opened_list_channel)
+      {:ok, :chan_list}
+    end)
+    |> expect(:exec, fn :dummy_conn, :chan_list, _cmd -> :ok end)
+    |> stub(:open_channel, fn :dummy_conn -> {:ok, :chan_extra} end)
+    |> stub(:exec, fn :dummy_conn, chan_id, cmd ->
+      cond do
+        String.contains?(cmd, "caudata-batch-stats") ->
+          send(test_pid, {:batch_chan, chan_id})
+          :ok
+
+        String.contains?(cmd, "METRICS:") ->
+          send(test_pid, :opened_metrics_channel)
+          :ok
+
+        true ->
+          :ok
+      end
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_metrics: true,
+          enable_events: false,
+          list_debounce_delay: 0,
+          log_debounce_delay: 0,
+          stats_debounce_delay: 0}}
+      )
+
+    assert_receive :opened_list_channel, 1000
+
+    bootstrap_ps =
+      "{\"ID\":\"#{full_id1}\",\"Names\":\"app1\",\"Image\":\"nginx\",\"Status\":\"Up\",\"State\":\"running\"}\n" <>
+        "{\"ID\":\"#{full_id2}\",\"Names\":\"app2\",\"Image\":\"redis\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, :chan_list, 0, bootstrap_ps}})
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:closed, :chan_list}})
+
+    assert_receive {:containers_updated, "batch-stats-server", _}, 1000
+    assert_receive {:batch_chan, batch_chan}, 1000
+
+    # Cycle 1: raw counters only (CPU needs a previous sample; HDR sets the env)
+    cycle1 =
+      "CTM_HDR: 8388608 4\n" <>
+        "CTM: #{full_id1} 101 1000 104857600 10485760 1000000 0 1000 2000\n" <>
+        "CTM: #{full_id2} 102 1000 209715200 0 0 0 0 0\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, cycle1}})
+
+    assert_receive {:containers_updated, "batch-stats-server", containers_1}, 1000
+
+    c1 = Enum.find(containers_1, &(&1.id == full_id1))
+    c2 = Enum.find(containers_1, &(&1.id == full_id2))
+
+    # Working set = usage - cache (docker stats semantics), limit = host total
+    assert c1.ram_bytes == 94_371_840
+    assert c1.ram_text == "90MiB / 8GiB"
+    assert c1.cpu_text == "--"
+    assert c1.net_rx_speed == 0
+
+    assert c2.ram_bytes == 209_715_200
+    assert c2.ram_text == "200MiB / 8GiB"
+
+    # Cycle 2: deltas produce CPU % (1 full core = 100% regardless of ncpu) and net rates
+    cycle2 = "CTM: #{full_id1} 101 4000 104857600 10485760 4000000 0 1003000 2000\n"
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, cycle2}})
+
+    assert_receive {:containers_updated, "batch-stats-server", containers_2}, 1000
+
+    c1_2 = Enum.find(containers_2, &(&1.id == full_id1))
+    # 3s CPU over 3s wall on 4 cores => 100% (1 core saturated, docker stats semantics)
+    assert c1_2.cpu_text == "100.00%"
+    # 1_002_000 bytes over 3s => 334_000 B/s
+    assert c1_2.net_rx_speed == 334_000
+    assert c1_2.net_tx_speed == 0
+
+    # Cycle 3: 12s CPU over 3s wall on 4 cores => 400%, with ongoing rx traffic
+    cycle3 = "CTM: #{full_id1} 101 7000 104857600 10485760 16000000 0 2003000 2000\n"
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, cycle3}})
+
+    assert_receive {:containers_updated, "batch-stats-server", containers_3}, 1000
+    c1_3 = Enum.find(containers_3, &(&1.id == full_id1))
+    assert c1_3.cpu_text == "400.00%"
+    assert c1_3.net_rx_speed == 333_333
+
+    # Non-advancing timestamp (reboot/duplicate/uptime failure) re-baselines without spikes
+    cycle_reset = "CTM: #{full_id1} 101 7000 104857600 10485760 19000000 0 3003000 5000\n"
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, cycle_reset}})
+
+    assert_receive {:containers_updated, "batch-stats-server", containers_4}, 1000
+    c1_4 = Enum.find(containers_4, &(&1.id == full_id1))
+    assert c1_4.cpu_text == "400.00%"
+    assert c1_4.net_rx_speed == 0
+    assert c1_4.net_tx_speed == 0
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "batch stats clears short-ID samples on full-ID die event, drops stale stats on exited refresh, and resets on disconnect" do
+    profile =
+      Profile.new(%{
+        "id" => "batch-lifecycle-server",
+        "host_name" => "10.0.0.51",
+        "host_pattern" => "batch-lifecycle",
+        "port" => 22,
+        "user" => "root"
+      })
+
+    test_pid = self()
+    full_id = String.duplicate("a", 64)
+    short_id = String.slice(full_id, 0, 12)
+    full_id2 = String.duplicate("b", 64)
+    short_id2 = String.slice(full_id2, 0, 12)
+
+    Mock
+    |> stub(:connect, fn "10.0.0.51", 22, _opts -> {:ok, :dummy_conn} end)
+    |> expect(:open_channel, fn :dummy_conn ->
+      send(test_pid, :opened_list_channel)
+      {:ok, :chan_list}
+    end)
+    |> stub(:open_channel, fn :dummy_conn -> {:ok, make_ref()} end)
+    |> stub(:exec, fn :dummy_conn, chan_id, cmd ->
+      cond do
+        String.contains?(cmd, "caudata-batch-stats") ->
+          send(test_pid, {:batch_chan, chan_id})
+          :ok
+
+        String.contains?(cmd, "docker events") ->
+          send(test_pid, {:events_chan, chan_id})
+          :ok
+
+        String.contains?(cmd, "docker ps") and chan_id != :chan_list ->
+          send(test_pid, {:list_chan, chan_id})
+          :ok
+
+        true ->
+          :ok
+      end
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_metrics: true,
+          enable_events: true,
+          list_debounce_delay: 0,
+          log_debounce_delay: 0,
+          stats_debounce_delay: 0}}
+      )
+
+    assert_receive :opened_list_channel, 1000
+
+    running_ps =
+      "{\"ID\":\"#{full_id}\",\"Names\":\"api\",\"Image\":\"nginx\",\"Status\":\"Up\",\"State\":\"running\"}\n" <>
+        "{\"ID\":\"#{full_id2}\",\"Names\":\"worker\",\"Image\":\"alpine\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, :chan_list, 0, running_ps}})
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:closed, :chan_list}})
+
+    assert_receive {:containers_updated, "batch-lifecycle-server", _}, 1000
+    assert_receive {:events_chan, events_chan}, 1000
+    assert_receive {:batch_chan, batch_chan}, 1000
+
+    # Feed samples keyed by 12-char short IDs for both running containers
+    samples =
+      "CTM_HDR: 8388608 4\n" <>
+        "CTM: #{short_id} 101 1000 104857600 0 1000000 0 1000 2000\n" <>
+        "CTM: #{short_id2} 102 1000 52428800 0 500000 0 0 0\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, samples}})
+    assert_receive {:containers_updated, "batch-lifecycle-server", live_containers}, 1000
+    assert Enum.find(live_containers, &(&1.id == full_id)).ram_bytes == 104_857_600
+    assert Enum.find(live_containers, &(&1.id == full_id2)).ram_bytes == 52_428_800
+
+    # docker events emits 64-char full ID: must drop short-ID sample and stats keys
+    die_event =
+      "{\"status\":\"die\",\"id\":\"#{full_id}\",\"Actor\":{\"Attributes\":{\"name\":\"api\",\"image\":\"nginx\"}}}\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, events_chan, 0, die_event}})
+    assert_receive {:containers_updated, "batch-lifecycle-server", after_die}, 1000
+    c_dead = Enum.find(after_die, &(&1.id == full_id))
+    refute Map.has_key?(c_dead, :cpu_text)
+    refute Map.has_key?(c_dead, :ram_bytes)
+    refute Map.has_key?(:sys.get_state(worker_pid).container_ctm_samples, short_id)
+
+    # Late/in-flight CTM sample arriving after die must be ignored (no resurrection)
+    late_sample = "CTM: #{short_id} 101 2000 104857600 0 2000000 0 5000 6000\n"
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, late_sample}})
+    state_after_late = :sys.get_state(worker_pid)
+    c_still_dead = Enum.find(state_after_late.containers, &(&1.id == full_id))
+    refute Map.has_key?(c_still_dead, :cpu_text)
+    refute Map.has_key?(c_still_dead, :ram_bytes)
+    refute Map.has_key?(state_after_late.container_ctm_samples, short_id)
+
+    # Refresh marking a previously running container (worker) as exited must not copy stale stats
+    GenServer.cast(worker_pid, :refresh_containers)
+    assert_receive {:list_chan, refresh_chan}, 1000
+
+    exited_ps =
+      "{\"ID\":\"#{full_id}\",\"Names\":\"api\",\"Image\":\"nginx\",\"Status\":\"Exited (0)\",\"State\":\"exited\"}\n" <>
+        "{\"ID\":\"#{full_id2}\",\"Names\":\"worker\",\"Image\":\"alpine\",\"Status\":\"Exited (0)\",\"State\":\"exited\"}\n"
+
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, refresh_chan, 0, exited_ps}})
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:closed, refresh_chan}})
+
+    assert_receive {:containers_updated, "batch-lifecycle-server", after_refresh}, 1000
+    c_worker_exited = Enum.find(after_refresh, &(&1.id == full_id2))
+    assert c_worker_exited.state == "exited"
+    refute Map.has_key?(c_worker_exited, :ram_bytes)
+    refute Map.has_key?(c_worker_exited, :cpu_text)
+    assert :sys.get_state(worker_pid).container_ctm_samples == %{}
+
+    # Populate batch env and verify disconnect resets all batch state
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:data, batch_chan, 0, "CTM_HDR: 4194304 2\n"}})
+    _ = :sys.get_state(worker_pid)
+    send(worker_pid, {:ssh_cm, :dummy_conn, {:closed, :dummy_conn}})
+
+    state_after = :sys.get_state(worker_pid)
+    assert state_after.container_stats_mode == nil
+    assert state_after.container_stats_buffer == ""
+    assert state_after.container_ctm_samples == %{}
+    assert state_after.container_ctm_env == nil
 
     stop_supervised(ServerWorker)
   end

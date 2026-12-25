@@ -1056,4 +1056,9 @@ defmodule Caudata.UI.ViewHelper do
   end
 
   def format_speed(_), do: "0 B/s"
+
+  @doc """
+  Formats a byte count into docker-stats style units (`45.2MiB`, `1.94GiB`).
+  """
+  defdelegate format_bytes(bytes), to: Caudata.ContainerStats
 end

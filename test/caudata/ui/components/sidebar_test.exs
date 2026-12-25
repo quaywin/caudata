@@ -245,4 +245,85 @@ defmodule Caudata.UI.Components.SidebarTest do
     assert String.contains?(rendered_text, "120.0 KB/s")
     assert String.contains?(rendered_text, "45.0 KB/s")
   end
+
+  test "ContainerList fits right-aligned RAM within box width and renders total RAM footer", %{
+    state: state
+  } do
+    box_area = %Rect{x: 0, y: 0, width: 30, height: 6}
+
+    containers = [
+      %{
+        id: "c1",
+        name: "very-long-service-container-name",
+        image: "nginx",
+        state: "running",
+        ram_bytes: 94_371_840
+      },
+      %{
+        id: "c2",
+        name: "redis",
+        image: "redis",
+        state: "running",
+        ram_bytes: 209_715_200
+      }
+    ]
+
+    metrics = {10, 20, 1.0, 8.0, 30, 3.0, 10, 0, 0}
+
+    state = %{
+      state
+      | selected_container_id: "c1",
+        containers: %{"test-server" => containers},
+        metrics: %{"test-server" => metrics}
+    }
+
+    {widget, _} = Caudata.UI.Components.Sidebar.ContainerList.render(state, box_area)
+
+    assert length(widget.text) == 3
+
+    [row1, row2, footer] =
+      Enum.map(widget.text, fn line ->
+        Enum.map_join(line.spans, "", & &1.content)
+      end)
+
+    assert String.ends_with?(row1, "90MiB")
+    assert String.ends_with?(row2, "200MiB")
+    assert String.contains?(footer, "Σ 290MiB / 8GiB")
+
+    # 2 borders + 2 prefix + 3 cols (emoji + space); inner width is width - 2.
+    # String.length counts the emoji as 1 codepoint, so display width is len + 1.
+    inner_width = box_area.width - 2
+    assert String.length(row1) + 1 <= inner_width
+    assert String.length(row2) + 1 <= inner_width
+  end
+
+  test "ContainerList footer line is included in scroll_y and scrollbar", %{state: state} do
+    containers =
+      Enum.map(1..4, fn i ->
+        %{
+          id: "c-#{i}",
+          name: "app-#{i}",
+          image: "nginx",
+          state: "running",
+          ram_bytes: 104_857_600
+        }
+      end)
+
+    # inner_height = 6 - 2 = 4; with 4 containers + 1 footer line = 5 rows,
+    # selecting the last container must scroll to show the footer row and show scrollbar.
+    box_area = %Rect{x: 0, y: 0, width: 38, height: 6}
+
+    state = %{
+      state
+      | selected_container_id: "c-4",
+        containers: %{"test-server" => containers},
+        metrics: %{}
+    }
+
+    widgets = Caudata.UI.Components.Sidebar.ContainerList.render(state, box_area)
+    assert [{widget, _}, {scrollbar, _}] = widgets
+    assert widget.scroll == {1, 0}
+    assert scrollbar.content_length == 1
+    assert scrollbar.position == 1
+  end
 end

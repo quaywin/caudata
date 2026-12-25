@@ -43,50 +43,83 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
           end
 
         true ->
-          Enum.map(enabled_containers, fn container ->
-            is_selected = to_string(state.selected_container_id) == to_string(container.id)
-            prefix = if is_selected, do: "> ", else: "  "
+          # Reserve borders (2) + selection prefix (2) + icon (up to 3 cols for
+          # 2-cell emoji + space) so the live RAM reading stays inside the box.
+          row_width = max(0, box_area.width - 7)
 
-            is_file = ViewHelper.file_container?(container)
-            is_service = ViewHelper.service_container?(container)
+          rows =
+            Enum.map(enabled_containers, fn container ->
+              is_selected = to_string(state.selected_container_id) == to_string(container.id)
+              prefix = if is_selected, do: "> ", else: "  "
 
-            container_image = Map.get(container, :image)
+              is_file = ViewHelper.file_container?(container)
+              is_service = ViewHelper.service_container?(container)
 
-            is_launchd =
-              container_image == "launchd" or
-                String.starts_with?(to_string(container.id), "launchd:")
+              container_image = Map.get(container, :image)
 
-            is_running =
-              Map.get(container, :state) == "running" or is_file or is_service
+              is_launchd =
+                container_image == "launchd" or
+                  String.starts_with?(to_string(container.id), "launchd:")
 
-            {icon, icon_color} =
-              cond do
-                is_file -> {"📄 ", :yellow}
-                is_launchd -> {"⚙ ", :light_blue}
-                is_service -> {"⚙ ", :magenta}
-                is_running -> {"🐳 ", :cyan}
-                true -> {"🔴 ", :red}
-              end
+              is_running =
+                Map.get(container, :state) == "running" or is_file or is_service
 
-            fg_color =
-              cond do
-                is_selected && focus == :containers -> :green
-                is_selected -> :white
-                not is_running -> :dark_gray
-                true -> :white
-              end
+              {icon, icon_color} =
+                cond do
+                  is_file -> {"📄 ", :yellow}
+                  is_launchd -> {"⚙ ", :light_blue}
+                  is_service -> {"⚙ ", :magenta}
+                  is_running -> {"🐳 ", :cyan}
+                  true -> {"🔴 ", :red}
+                end
 
-            style = %Style{
-              fg: fg_color,
-              modifiers: if(is_selected, do: [:bold], else: [])
-            }
+              fg_color =
+                cond do
+                  is_selected && focus == :containers -> :green
+                  is_selected -> :white
+                  not is_running -> :dark_gray
+                  true -> :white
+                end
 
-            Line.new([
-              Span.new(prefix, style: style),
-              Span.new(icon, style: %Style{fg: icon_color}),
-              Span.new(container.name, style: style)
-            ])
-          end)
+              style = %Style{
+                fg: fg_color,
+                modifiers: if(is_selected, do: [:bold], else: [])
+              }
+
+              ram_bytes = Map.get(container, :ram_bytes)
+              ram_text = if is_integer(ram_bytes), do: ViewHelper.format_bytes(ram_bytes)
+
+              {name_text, ram_span} =
+                if ram_text do
+                  ram_len = String.length(ram_text)
+                  name_max = max(1, row_width - ram_len - 1)
+
+                  truncated =
+                    container.name
+                    |> to_string()
+                    |> String.slice(0, name_max)
+
+                  {String.pad_trailing(truncated, name_max + 1),
+                   Span.new(ram_text, style: %Style{fg: :dark_gray})}
+                else
+                  {to_string(container.name), nil}
+                end
+
+              spans =
+                [
+                  Span.new(prefix, style: style),
+                  Span.new(icon, style: %Style{fg: icon_color}),
+                  Span.new(name_text, style: style)
+                ]
+
+              spans = if ram_span, do: spans ++ [ram_span], else: spans
+
+              Line.new(spans)
+            end)
+
+          total_line = build_total_ram_line(enabled_containers, state, selected_profile)
+
+          if total_line, do: rows ++ [total_line], else: rows
       end
 
     active_panel = Map.get(state, :active_panel, :sidebar)
@@ -104,7 +137,7 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
         &(to_string(&1.id) == to_string(state.selected_container_id))
       )
 
-    n = length(enabled_containers)
+    n = if enabled_containers == [], do: 0, else: length(container_rows)
     inner_height = max(0, box_area.height - 2)
 
     scroll_y = ViewHelper.centered_scroll_y(selected_idx, n, inner_height)
@@ -138,6 +171,46 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
       [{widget, box_area}, {scrollbar_widget, box_area}]
     else
       {widget, box_area}
+    end
+  end
+
+  # Footer row summing the live working-set RAM of all running containers,
+  # compared against the host total when server metrics are available.
+  defp build_total_ram_line(containers, state, selected_profile) do
+    running_ram =
+      containers
+      |> Enum.filter(&(Map.get(&1, :state) == "running" and is_integer(Map.get(&1, :ram_bytes))))
+      |> Enum.map(&Map.get(&1, :ram_bytes))
+
+    case running_ram do
+      [] ->
+        nil
+
+      ram_list ->
+        total = Enum.sum(ram_list)
+        host_total = host_total_bytes(state, selected_profile)
+
+        text =
+          if is_integer(host_total) and host_total > 0 do
+            "  Σ #{ViewHelper.format_bytes(total)} / #{ViewHelper.format_bytes(host_total)}"
+          else
+            "  Σ #{ViewHelper.format_bytes(total)}"
+          end
+
+        Line.new([Span.new(text, style: %Style{fg: :cyan})])
+    end
+  end
+
+  defp host_total_bytes(_state, nil), do: nil
+
+  defp host_total_bytes(state, profile) do
+    case Map.get(state.metrics, profile.id) do
+      {_cpu, _ram_pct, _used_ram, total_ram_gb, _disk_pct, _used_disk, _total_disk, _rx, _tx}
+      when is_number(total_ram_gb) ->
+        round(total_ram_gb * 1024 * 1024 * 1024)
+
+      _ ->
+        nil
     end
   end
 end

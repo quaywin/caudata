@@ -53,6 +53,9 @@ defmodule Caudata.ServerWorker do
     container_stats_channel_id: nil,
     container_stats_timer: nil,
     container_stats_buffer: "",
+    container_stats_mode: nil,
+    container_ctm_samples: %{},
+    container_ctm_env: nil,
     log_stream_timer: nil,
     log_debounce_delay: 100,
     stats_debounce_delay: 300,
@@ -770,7 +773,14 @@ defmodule Caudata.ServerWorker do
 
       conn_ref == state.conn_ref && channel_id == state.container_stats_channel_id ->
         Logger.info("SSH Channel closed for container stats on #{state.profile.id}")
-        {:noreply, %{state | container_stats_channel_id: nil}}
+
+        {:noreply,
+         %{
+           state
+           | container_stats_channel_id: nil,
+             container_stats_buffer: "",
+             container_stats_mode: nil
+         }}
 
       conn_ref == state.conn_ref && channel_id == state.metrics_channel_id ->
         Logger.info("SSH Channel closed for metrics on #{state.profile.id}")
@@ -1163,6 +1173,10 @@ defmodule Caudata.ServerWorker do
          events_channel_id: nil,
          metrics_channel_id: nil,
          container_stats_channel_id: nil,
+         container_stats_buffer: "",
+         container_stats_mode: nil,
+         container_ctm_samples: %{},
+         container_ctm_env: nil,
          reconnect_delay: next_delay,
          reconnect_timer: timer,
          validation_channels: %{},
@@ -1491,6 +1505,12 @@ defmodule Caudata.ServerWorker do
             state
         end
 
+      String.starts_with?(clean_line, "CTM_HDR: ") ->
+        apply_ctm_env(clean_line, state)
+
+      String.starts_with?(clean_line, "CTM: ") ->
+        apply_ctm_sample(clean_line, state)
+
       String.starts_with?(clean_line, "CONTAINER_METRICS:") ->
         case String.split(clean_line, " | ") do
           [prefix_id, cpu_val, mem_val, net_bytes_str | _] ->
@@ -1564,6 +1584,127 @@ defmodule Caudata.ServerWorker do
 
       true ->
         state
+    end
+  end
+
+  # Applies the batch collector's environment line: `{host_memtotal_kb, ncpu}`.
+  defp apply_ctm_env(line, state) do
+    case Caudata.ContainerStats.parse_hdr_line(line) do
+      {memtotal_kb, ncpu} -> %{state | container_ctm_env: {memtotal_kb, ncpu}}
+      nil -> state
+    end
+  end
+
+  # Applies one raw CTM counter sample, deriving the docker-stats-equivalent
+  # values client-side: working-set memory, CPU percent of all host cores and
+  # network rates, all from deltas against the previous sample of that container.
+  defp apply_ctm_sample(line, state) do
+    case Caudata.ContainerStats.parse_ctm_line(line) do
+      nil ->
+        state
+
+      sample ->
+        %{id: id} = sample
+
+        # Ignore samples for unknown or already-exited containers so in-flight
+        # CTM lines arriving after a `die` event cannot resurrect stale stats.
+        has_running_match? =
+          id != "" and
+            Enum.any?(state.containers, fn c ->
+              Map.get(c, :state) == "running" and match_container_id?(c.id, id)
+            end)
+
+        if has_running_match? do
+          ncpu =
+            case state.container_ctm_env do
+              {_total_kb, ncpu} -> ncpu
+              nil -> 1
+            end
+
+          samples = state.container_ctm_samples || %{}
+
+          {cpu_text, rx_speed, tx_speed, updated_samples} =
+            case Map.get(samples, id) do
+              {prev_ts, prev_cpu, prev_rx, prev_tx} when sample.ts_ms > prev_ts ->
+                dt_ms = sample.ts_ms - prev_ts
+                dt_s = dt_ms / 1000.0
+
+                cpu_pct =
+                  Caudata.ContainerStats.cpu_percent(prev_cpu, sample.cpu_usec, dt_ms, ncpu)
+
+                rx_spd = round(max(sample.rx_bytes - prev_rx, 0) / dt_s)
+                tx_spd = round(max(sample.tx_bytes - prev_tx, 0) / dt_s)
+
+                cpu_text = Caudata.ContainerStats.format_cpu(cpu_pct)
+
+                next =
+                  Map.put(
+                    samples,
+                    id,
+                    {sample.ts_ms, sample.cpu_usec, sample.rx_bytes, sample.tx_bytes}
+                  )
+
+                {cpu_text, rx_spd, tx_spd, next}
+
+              _ ->
+                next =
+                  Map.put(
+                    samples,
+                    id,
+                    {sample.ts_ms, sample.cpu_usec, sample.rx_bytes, sample.tx_bytes}
+                  )
+
+                # No previous sample yet, or timestamp did not advance (reboot,
+                # duplicate line, unreadable /proc/uptime): re-baseline without
+                # computing spikes, and keep any existing cpu_text.
+                {nil, 0, 0, next}
+            end
+
+          # Effective limit for display: the container limit when set, otherwise
+          # the host total — matching what `docker stats` shows as the denominator.
+          limit_bytes =
+            cond do
+              sample.mem_max_bytes > 0 ->
+                sample.mem_max_bytes
+
+              state.container_ctm_env != nil ->
+                {memtotal_kb, _ncpu} = state.container_ctm_env
+                memtotal_kb * 1024
+
+              true ->
+                0
+            end
+
+          working = Caudata.ContainerStats.working_set(sample.mem_bytes, sample.file_bytes)
+          ram_text = Caudata.ContainerStats.format_mem_pair(working, limit_bytes)
+
+          updated_containers =
+            Enum.map(state.containers, fn container ->
+              if Map.get(container, :state) == "running" and
+                   match_container_id?(container.id, id) do
+                container
+                |> Map.put(:cpu_text, cpu_text || Map.get(container, :cpu_text) || "--")
+                |> Map.put(:ram_text, ram_text)
+                |> Map.put(:ram_bytes, working)
+                |> Map.put(:ram_limit_bytes, limit_bytes)
+                |> Map.put(:net_rx_speed, rx_speed)
+                |> Map.put(:net_tx_speed, tx_speed)
+              else
+                container
+              end
+            end)
+
+          state = %{state | container_ctm_samples: updated_samples}
+
+          if updated_containers != state.containers do
+            state = %{state | containers: updated_containers, containers_dirty: true}
+            schedule_containers_broadcast(state)
+          else
+            state
+          end
+        else
+          state
+        end
     end
   end
 
@@ -1654,12 +1795,16 @@ defmodule Caudata.ServerWorker do
     updated_containers =
       Enum.map(state.containers, fn c ->
         if c.id == id do
-          %{c | status: "Exited", state: "exited"}
+          c
+          |> Map.put(:status, "Exited")
+          |> Map.put(:state, "exited")
+          |> clear_container_stats_fields()
         else
           c
         end
       end)
 
+    state = drop_container_stat_samples(state, id)
     sync_container_workers(state, updated_containers)
   end
 
@@ -1676,6 +1821,7 @@ defmodule Caudata.ServerWorker do
     end
 
     updated_containers = Enum.reject(state.containers, &(&1.id == id))
+    state = drop_container_stat_samples(state, id)
     sync_container_workers(state, updated_containers)
   end
 
@@ -1913,6 +2059,33 @@ defmodule Caudata.ServerWorker do
     if Map.has_key?(source, key), do: Map.put(map, key, Map.get(source, key)), else: map
   end
 
+  defp clear_container_stats_fields(container) do
+    Map.drop(container, [
+      :cpu_text,
+      :ram_text,
+      :ram_bytes,
+      :ram_limit_bytes,
+      :net_rx_speed,
+      :net_tx_speed
+    ])
+  end
+
+  defp drop_container_stat_samples(state, container_id) do
+    %{
+      state
+      | container_ctm_samples: drop_matching_samples(state.container_ctm_samples, container_id),
+        container_net_samples: drop_matching_samples(state.container_net_samples, container_id)
+    }
+  end
+
+  defp drop_matching_samples(nil, _container_id), do: %{}
+
+  defp drop_matching_samples(samples, container_id) do
+    Map.reject(samples, fn {sample_id, _sample} ->
+      match_container_id?(container_id, sample_id)
+    end)
+  end
+
   defp sync_container_workers(state, new_containers) do
     # 1. Sort by category (Docker -> System services -> File logs), then alphabetically by name
     sorted_containers =
@@ -1939,11 +2112,17 @@ defmodule Caudata.ServerWorker do
             new_c
 
           old_c ->
-            new_c
-            |> maybe_put(old_c, :cpu_text)
-            |> maybe_put(old_c, :ram_text)
-            |> maybe_put(old_c, :net_rx_speed)
-            |> maybe_put(old_c, :net_tx_speed)
+            if Map.get(new_c, :state) == "running" do
+              new_c
+              |> maybe_put(old_c, :cpu_text)
+              |> maybe_put(old_c, :ram_text)
+              |> maybe_put(old_c, :ram_bytes)
+              |> maybe_put(old_c, :ram_limit_bytes)
+              |> maybe_put(old_c, :net_rx_speed)
+              |> maybe_put(old_c, :net_tx_speed)
+            else
+              new_c
+            end
         end
       end)
 
@@ -2004,13 +2183,26 @@ defmodule Caudata.ServerWorker do
         end
       end)
 
+    running_ids =
+      sorted_containers
+      |> Enum.filter(&(Map.get(&1, :state) == "running"))
+      |> Enum.map(& &1.id)
+
+    prune_samples = fn samples ->
+      Map.filter(samples || %{}, fn {sample_id, _sample} ->
+        Enum.any?(running_ids, &match_container_id?(&1, sample_id))
+      end)
+    end
+
     broadcast_containers(state.profile.id, sorted_containers)
 
     %{
       state
       | containers: sorted_containers,
         container_pids: updated_pids,
-        container_monitors: updated_monitors
+        container_monitors: updated_monitors,
+        container_ctm_samples: prune_samples.(state.container_ctm_samples),
+        container_net_samples: prune_samples.(state.container_net_samples)
     }
   end
 
@@ -2139,7 +2331,12 @@ defmodule Caudata.ServerWorker do
       state.ssh_client.close_channel(state.conn_ref, state.container_stats_channel_id)
     end
 
-    %{state | container_stats_channel_id: nil, container_stats_buffer: ""}
+    %{
+      state
+      | container_stats_channel_id: nil,
+        container_stats_buffer: "",
+        container_stats_mode: nil
+    }
   end
 
   defp cancel_container_stats_timer(state) do
@@ -2198,9 +2395,60 @@ defmodule Caudata.ServerWorker do
   end
 
   defp start_container_stats_streaming!(state) do
-    state = close_container_stats_channel(state)
+    if state.enable_metrics && state.conn_ref do
+      if state.container_stats_mode == :batch && state.container_stats_channel_id do
+        # Batch collector already covers every running container; no need to
+        # restart it on selection/list changes.
+        state
+      else
+        state = close_container_stats_channel(state)
 
-    if state.enable_metrics && state.conn_ref && docker_container?(state.active_container_id) do
+        case open_batch_stats_channel(state) do
+          {:ok, state} -> state
+          :error -> start_legacy_container_stats_streaming!(state)
+        end
+      end
+    else
+      state
+    end
+  end
+
+  # Opens the single batch channel that streams cgroup stats for all running
+  # containers (see Caudata.ContainerStats.batch_script/0). Falls back to the
+  # legacy per-container `docker stats` collector when it cannot start.
+  defp open_batch_stats_channel(state) do
+    case state.ssh_client.open_channel(state.conn_ref) do
+      {:ok, stats_channel_id} ->
+        wrapped_cmd =
+          Caudata.Shell.wrap_sudo(Caudata.ContainerStats.batch_script(), state.profile.password)
+
+        case state.ssh_client.exec(state.conn_ref, stats_channel_id, wrapped_cmd) do
+          :ok ->
+            Logger.info("Starting batch container stats collector for #{state.profile.id}...")
+
+            {:ok,
+             %{
+               state
+               | container_stats_channel_id: stats_channel_id,
+                 container_stats_buffer: "",
+                 container_stats_mode: :batch
+             }}
+
+          {:error, reason} ->
+            Logger.warning("Failed to exec batch stats command: #{inspect(reason)}")
+            state.ssh_client.close_channel(state.conn_ref, stats_channel_id)
+            :error
+        end
+
+      {:error, reason} ->
+        Logger.warning("Failed to open channel for batch container stats: #{inspect(reason)}")
+        :error
+    end
+  end
+
+  # Legacy fallback: `docker stats` stream for the currently active container only.
+  defp start_legacy_container_stats_streaming!(state) do
+    if state.conn_ref && docker_container?(state.active_container_id) do
       Logger.info("Starting container stats collector for #{state.active_container_id}...")
 
       case state.ssh_client.open_channel(state.conn_ref) do
@@ -2214,7 +2462,12 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, stats_channel_id, wrapped_cmd) do
             :ok ->
-              %{state | container_stats_channel_id: stats_channel_id, container_stats_buffer: ""}
+              %{
+                state
+                | container_stats_channel_id: stats_channel_id,
+                  container_stats_buffer: "",
+                  container_stats_mode: :legacy
+              }
 
             {:error, reason} ->
               Logger.warning("Failed to exec container stats command: #{inspect(reason)}")

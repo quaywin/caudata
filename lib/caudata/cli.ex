@@ -192,6 +192,44 @@ defmodule Caudata.CLI do
   end
 
   defp get_latest_tag do
+    case get_latest_tag_from_redirect() do
+      {:ok, tag_name} ->
+        {:ok, tag_name}
+
+      {:error, _redirect_reason} ->
+        get_latest_tag_from_api()
+    end
+  end
+
+  defp get_latest_tag_from_redirect do
+    url = "https://github.com/#{@owner}/#{@repo}/releases/latest"
+    Application.ensure_all_started(:inets)
+    Application.ensure_all_started(:ssl)
+
+    headers = [{~c"user-agent", ~c"caudata-updater"}]
+    http_opts = [autoredirect: false, timeout: 10_000, ssl: ssl_verify_opts()]
+
+    case :httpc.request(:head, {to_charlist(url), headers}, http_opts, []) do
+      {:ok, {{_, status, _}, resp_headers, _body}} when status in [301, 302, 303, 307, 308] ->
+        location =
+          Enum.find_value(resp_headers, fn {k, v} ->
+            if String.downcase(to_string(k)) == "location", do: to_string(v)
+          end)
+
+        case extract_tag_from_location(location) do
+          {:ok, tag} -> {:ok, tag}
+          :error -> {:error, "Could not parse release tag from redirect location"}
+        end
+
+      {:ok, {{_, status, _}, _, _}} ->
+        {:error, "HTTP status #{status}"}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp get_latest_tag_from_api do
     url = "https://api.github.com/repos/#{@owner}/#{@repo}/releases/latest"
 
     case download_json(url) do
@@ -201,10 +239,25 @@ defmodule Caudata.CLI do
           _ -> {:error, "Invalid JSON structure from GitHub API"}
         end
 
+      {:error, "HTTP status 403"} ->
+        {:error, "GitHub API rate limit exceeded (HTTP 403)"}
+
       {:error, reason} ->
         {:error, reason}
     end
   end
+
+  @doc """
+  Extracts a release tag name from a GitHub `/releases/latest` redirect `Location` header.
+  """
+  def extract_tag_from_location(location) when is_binary(location) do
+    case Regex.run(~r{/releases/tag/([^/?#]+)}, location) do
+      [_, tag] when tag != "" -> {:ok, tag}
+      _ -> :error
+    end
+  end
+
+  def extract_tag_from_location(_), do: :error
 
   defp download_json(url), do: http_get(url, 10_000)
 

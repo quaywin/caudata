@@ -43,4 +43,23 @@ defmodule Caudata.CLITest do
       assert CLI.handle_args([]) == :continue
     end
   end
+
+  describe "extract_tag_from_location/1" do
+    test "extracts tag from absolute and relative GitHub release redirects" do
+      assert CLI.extract_tag_from_location(
+               "https://github.com/quaywin/caudata/releases/tag/v0.2.15"
+             ) == {:ok, "v0.2.15"}
+
+      assert CLI.extract_tag_from_location("/quaywin/caudata/releases/tag/v1.0.0?foo=bar") ==
+               {:ok, "v1.0.0"}
+    end
+
+    test "returns :error for non-tag locations" do
+      assert CLI.extract_tag_from_location("https://github.com/quaywin/caudata/releases") ==
+               :error
+
+      assert CLI.extract_tag_from_location("") == :error
+      assert CLI.extract_tag_from_location(nil) == :error
+    end
+  end
 end

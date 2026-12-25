@@ -59,11 +59,17 @@ fi
 # Determine version
 if [ -z "$VERSION" ]; then
   info "Fetching latest version from GitHub..."
-  LATEST_RELEASE_URL="https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest"
-  # Fetch latest tag name using curl, with a fallback if curl fails or API rate limit hit
-  VERSION=$(curl -sSL "$LATEST_RELEASE_URL" | grep '"tag_name":' | sed -E 's/.*"tag_name": "([^"]+)".*/\1/')
+  # Primary: web /releases/latest 302 redirect (avoids unauthenticated GitHub API rate limits)
+  LATEST_WEB_URL="https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest"
+  VERSION=$(curl -sI "$LATEST_WEB_URL" | tr -d '\r' | awk 'tolower($1) == "location:" {print $2; exit}' | sed -nE 's|.*/releases/tag/([^/?#]+).*|\1|p')
+
   if [ -z "$VERSION" ]; then
-    error "Could not auto-detect the latest version from GitHub API (might be rate-limited). Please specify VERSION environment variable. (e.g. VERSION=v0.1.0 sh -c \"\$(curl ...)\")"
+    LATEST_RELEASE_URL="https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest"
+    VERSION=$(curl -sSL "$LATEST_RELEASE_URL" | grep '"tag_name":' | sed -E 's/.*"tag_name": "([^"]+)".*/\1/')
+  fi
+
+  if [ -z "$VERSION" ]; then
+    error "Could not auto-detect the latest version from GitHub (might be rate-limited). Please specify VERSION environment variable. (e.g. VERSION=v0.1.0 sh -c \"\$(curl ...)\")"
   fi
 fi
 

@@ -278,7 +278,11 @@ defmodule Caudata.UI.KeyRegistry do
             shortcut("[l]", "Level ", :yellow),
             shortcut("[f]", "Full ", :yellow),
             shortcut("[t]", "Time ", :magenta),
-            shortcut("[w]", if(ViewHelper.logs_wrap?(state), do: "NoWrap ", else: "Wrap "), :magenta),
+            shortcut(
+              "[w]",
+              if(ViewHelper.logs_wrap?(state), do: "NoWrap ", else: "Wrap "),
+              :magenta
+            ),
             shortcut("[/]", "Filter ", :white),
             shortcut("[e/E]", "Err ", :red),
             shortcut("[Enter]", "Detail ", :cyan),

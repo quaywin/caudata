@@ -273,8 +273,13 @@ defmodule Caudata.UI.Components.LogsPane do
       end
 
     selection_kind = Map.get(state, :selection_kind, :line)
-    selection_range = if selection_kind == :line, do: ViewHelper.get_selection_range(state), else: nil
-    char_bounds = if selection_kind == :char, do: ViewHelper.get_char_selection_bounds(state), else: nil
+
+    selection_range =
+      if selection_kind == :line, do: ViewHelper.get_selection_range(state), else: nil
+
+    char_bounds =
+      if selection_kind == :char, do: ViewHelper.get_char_selection_bounds(state), else: nil
+
     search_matcher = ViewHelper.active_search_matcher(state)
 
     log_lines =
@@ -373,7 +378,16 @@ defmodule Caudata.UI.Components.LogsPane do
            marks: marks
          }}
       else
-        {[], %{visible: false, rect: nil, thumb_top: 0, thumb_h: 0, total_rows: total_wrapped_lines, max_scroll: 0, marks: %{}}}
+        {[],
+         %{
+           visible: false,
+           rect: nil,
+           thumb_top: 0,
+           thumb_h: 0,
+           total_rows: total_wrapped_lines,
+           max_scroll: 0,
+           marks: %{}
+         }}
       end
 
     # Publish render-time row_map and geometry for O(1) mouse hit-testing
@@ -427,7 +441,8 @@ defmodule Caudata.UI.Components.LogsPane do
        ) do
     selecting? = state.mode == :selecting
 
-    Enum.map(wrapped_with_meta, fn {prefix_span, ts, chunk_idx, chunk_spans, raw_idx, seg_start_col} ->
+    Enum.map(wrapped_with_meta, fn {prefix_span, ts, chunk_idx, chunk_spans, raw_idx,
+                                    seg_start_col} ->
       rendered_spans =
         if selecting? and selection_kind == :char and char_bounds != nil do
           LogsSelection.apply_char_selection(
@@ -639,9 +654,13 @@ defmodule Caudata.UI.Components.LogsPane do
         Span.new(" Time: ", style: %Style{fg: :dark_gray}),
         Span.new(ts_label, style: %Style{fg: :cyan}),
         Span.new("  Stream: ", style: %Style{fg: :dark_gray}),
-        Span.new(stream_label, style: %Style{fg: if(stream_label == "STDERR", do: :red, else: :green)}),
+        Span.new(stream_label,
+          style: %Style{fg: if(stream_label == "STDERR", do: :red, else: :green)}
+        ),
         Span.new("  [#{mode_label}]", style: %Style{fg: :magenta, modifiers: [:bold]}),
-        Span.new("  Line #{clamped_scroll + 1}/#{max(1, total_lines)}", style: %Style{fg: :dark_gray})
+        Span.new("  Line #{clamped_scroll + 1}/#{max(1, total_lines)}",
+          style: %Style{fg: :dark_gray}
+        )
       ]),
       Line.new([Span.new(String.duplicate("─", inner_width), style: %Style{fg: :dark_gray})])
     ]

@@ -395,7 +395,11 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandler do
         grab_offset = div(sb.thumb_h, 2)
 
         target =
-          LogsSelection.scrollbar_pos_for_thumb(sb.rect.height, sb.total_rows, rel_y - grab_offset)
+          LogsSelection.scrollbar_pos_for_thumb(
+            sb.rect.height,
+            sb.total_rows,
+            rel_y - grab_offset
+          )
 
         {final_scroll, new_since_pin} =
           if target >= sb.max_scroll,
@@ -544,7 +548,10 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandler do
       max_scroll = get_max_scroll(state, displayed_logs)
       current_scroll = get_current_scroll(state, max_scroll)
       prefix_width = if Map.get(state, :show_timestamps, false), do: 22, else: 2
-      scroll_x = if ViewHelper.logs_wrap?(state), do: 0, else: max(0, Map.get(state, :logs_scroll_x, 0))
+
+      scroll_x =
+        if ViewHelper.logs_wrap?(state), do: 0, else: max(0, Map.get(state, :logs_scroll_x, 0))
+
       col_at_x = scroll_x + max(0, mouse.x - inner.x - prefix_width)
       layout = ViewHelper.build_row_layout(state, displayed_logs)
       last_log_idx = max(0, length(displayed_logs) - 1)

@@ -45,7 +45,8 @@ defmodule Caudata.UI.Components.HelpModal do
        {"e / E", "Jump to next / previous error log line"},
        {"Enter", "Open pretty-printed JSON / log detail popup"},
        {"v / V", "Enter Visual Selection mode (extend selection with j/k)"},
-       {"Mouse Drag / 2x / 3x", "Select chars, smart token (UUID/IP/URL), or full line & auto-copy"},
+       {"Mouse Drag / 2x / 3x",
+        "Select chars, smart token (UUID/IP/URL), or full line & auto-copy"},
        {"Scrollbar", "Drag thumb to scrub, click error/warn/search mark to jump"},
        {"y / Y", "Copy all displayed logs (or selected lines) to clipboard"},
        {"Esc", "Clear active filter regex / exit visual mode"}

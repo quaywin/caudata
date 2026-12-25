@@ -176,9 +176,10 @@ defmodule Caudata.UI.Components.LogsPaneTest do
       assert is_tuple(fs_widget.scroll)
     end
 
-    test "renders [NO-WRAP], [+N new], [CHAR: ...] badges, viewport_content_length, and error marks", %{
-      state: state
-    } do
+    test "renders [NO-WRAP], [+N new], [CHAR: ...] badges, viewport_content_length, and error marks",
+         %{
+           state: state
+         } do
       logs =
         for i <- 0..99 do
           msg =
@@ -470,7 +471,10 @@ defmodule Caudata.UI.Components.LogsPaneTest do
       # Changing container invalidates logs_jump_state even at the same scroll offset:
       # stale last_idx=24 would wrap to Error 1/2, fresh viewport lookup at scroll=23 finds Error 2/2
       s_other = Map.merge(s4, %{selected_container_id: "c2", logs_stream_gen: 99})
-      {s5, []} = Caudata.UI.KeyRegistry.dispatch_key(%{key: :char, char: "e", modifiers: []}, s_other)
+
+      {s5, []} =
+        Caudata.UI.KeyRegistry.dispatch_key(%{key: :char, char: "e", modifiers: []}, s_other)
+
       assert s5.logs_scroll_y == 23
       assert {msg5, 25} = s5.notification
       assert msg5 =~ "Error 2/2"
@@ -563,7 +567,10 @@ defmodule Caudata.UI.Components.LogsPaneTest do
         Caudata.UI.KeyRegistry.dispatch_key(%{key: :enter, modifiers: []}, s_plain)
 
       [plain_popup] = LogsPane.render_detail_modal(plain_modal)
-      plain_text = plain_popup.content.text |> Enum.flat_map(& &1.spans) |> Enum.map_join(& &1.content)
+
+      plain_text =
+        plain_popup.content.text |> Enum.flat_map(& &1.spans) |> Enum.map_join(& &1.content)
+
       assert plain_text =~ "[TEXT]"
       assert plain_text =~ plain_msg
     end

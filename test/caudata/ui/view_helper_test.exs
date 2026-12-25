@@ -201,6 +201,7 @@ defmodule Caudata.UI.ViewHelperTest do
       ]
 
       assert ViewHelper.count_wrapped_lines(lines, 50) == 3
+
       # Word-boundary wrap: "first line"(1), "second "|"line that "|"is quite "|"long"(4), "third"(1)
       assert ViewHelper.count_wrapped_lines(lines, 10) == 1 + 4 + 1
       assert ViewHelper.count_wrapped_lines([], 10) == 0
@@ -312,14 +313,23 @@ defmodule Caudata.UI.ViewHelperTest do
 
       assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "err"})) == 3
       assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "erro"})) == 2
-      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "error"}), & &1.message) == ["error boom"]
+
+      assert Enum.map(
+               ViewHelper.get_displayed_logs(%{base | filter_regex: "error"}),
+               & &1.message
+             ) == ["error boom"]
+
       # Backtracking to shorter query re-evaluates against full set
       assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "err"})) == 3
       # Dot is still treated as regex metacharacter
-      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "o.b"}), & &1.message) == [
-               "No logs captured yet."
-             ]
-      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "r.b"}), & &1.message) == ["error boom"]
+      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "o.b"}), & &1.message) ==
+               [
+                 "No logs captured yet."
+               ]
+
+      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "r.b"}), & &1.message) ==
+               ["error boom"]
+
       # Changing logs_stream_gen invalidates narrow cache
       alt_logs = [%{timestamp: nil, stream: :stdout, message: "error alt"}]
       alt = %{base | logs_stream_gen: 2, logs: alt_logs, filter_regex: "error"}

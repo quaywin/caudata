@@ -424,7 +424,14 @@ defmodule Caudata.LogStoreTest do
     assert stats.drop_count == 20
 
     snapshot = LogStore.get_snapshot(TestLogStore, "source_bulk_evict")
-    assert Enum.map(snapshot, & &1.message) == ["bulk 21", "bulk 22", "bulk 23", "bulk 24", "bulk 25"]
+
+    assert Enum.map(snapshot, & &1.message) == [
+             "bulk 21",
+             "bulk 22",
+             "bulk 23",
+             "bulk 24",
+             "bulk 25"
+           ]
   end
 
   test "prepend_logs deduplicates multi-line partial, full, and zero boundary overlaps" do

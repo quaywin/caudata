@@ -292,13 +292,18 @@ defmodule Caudata.ContainerStatsTest do
       assert script =~ "launchd_labels='com.example.worker homebrew.mxcl.redis'"
       refute script =~ "rm -rf"
       refute script =~ "$(id)"
-      assert script =~ "systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec"
+
+      assert script =~
+               "systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec"
+
       assert script =~ "CTM: systemd:%s"
       assert script =~ "launchctl list"
       assert script =~ "ps -o pid=,rss=,cputime="
       assert script =~ "CTM: launchd:$llabel"
 
-      assert ContainerStats.parse_ctm_line("CTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0") == %{
+      assert ContainerStats.parse_ctm_line(
+               "CTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0"
+             ) == %{
                id: "systemd:nginx.service",
                ts_ms: 1000,
                mem_bytes: 52_428_800,
@@ -309,7 +314,9 @@ defmodule Caudata.ContainerStatsTest do
                tx_bytes: 0
              }
 
-      assert ContainerStats.parse_ctm_line("CTM: launchd:com.example.worker 555 2000 31457280 0 1200000 0 0 0") == %{
+      assert ContainerStats.parse_ctm_line(
+               "CTM: launchd:com.example.worker 555 2000 31457280 0 1200000 0 0 0"
+             ) == %{
                id: "launchd:com.example.worker",
                ts_ms: 2000,
                mem_bytes: 31_457_280,
@@ -322,7 +329,9 @@ defmodule Caudata.ContainerStatsTest do
     end
 
     test "batch_script/1 has valid POSIX sh syntax and emits CTM lines for systemd and launchd" do
-      bin_dir = Path.join(System.tmp_dir!(), "caudata_ctm_test_#{System.unique_integer([:positive])}")
+      bin_dir =
+        Path.join(System.tmp_dir!(), "caudata_ctm_test_#{System.unique_integer([:positive])}")
+
       File.mkdir_p!(bin_dir)
       on_exit(fn -> File.rm_rf!(bin_dir) end)
 
@@ -385,7 +394,12 @@ defmodule Caudata.ContainerStatsTest do
         |> Enum.reject(&is_nil/1)
         |> Map.new(&{&1.id, &1})
 
-      assert %{mem_bytes: 52_428_800, file_bytes: 0, cpu_usec: 250_000, mem_max_bytes: 104_857_600} =
+      assert %{
+               mem_bytes: 52_428_800,
+               file_bytes: 0,
+               cpu_usec: 250_000,
+               mem_max_bytes: 104_857_600
+             } =
                parsed["systemd:nginx.service"]
 
       assert %{mem_bytes: 31_457_280, file_bytes: 0, cpu_usec: 62_500_000, mem_max_bytes: 0} =

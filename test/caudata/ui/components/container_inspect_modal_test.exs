@@ -57,7 +57,16 @@ defmodule Caudata.UI.Components.ContainerInspectModalTest do
 
   test "ContainerInspectModal slices visible lines to viewport and renders raw mode" do
     env = Enum.map(1..40, fn i -> "VAR_#{i}=value_#{i}" end)
-    raw = Jason.encode!([%{"Id" => "abcdef0123456789", "Name" => "/big", "State" => %{"Running" => true}, "Config" => %{"Env" => env}}])
+
+    raw =
+      Jason.encode!([
+        %{
+          "Id" => "abcdef0123456789",
+          "Name" => "/big",
+          "State" => %{"Running" => true},
+          "Config" => %{"Env" => env}
+        }
+      ])
 
     state = %{
       modal_visible: true,

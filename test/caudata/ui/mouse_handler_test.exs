@@ -592,15 +592,21 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     logs = for i <- 0..49, do: %{timestamp: nil, stream: :stdout, message: "Line #{i}"}
     long_state = %{state | logs: logs, height: 15, width: 100, logs_scroll_y: 0}
 
-    {s_down, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 50, y: 1}, long_state)
-    {s_drag, []} = MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 50, y: 13}, s_down)
+    {s_down, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 50, y: 1}, long_state)
+
+    {s_drag, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 50, y: 13}, s_down)
+
     stale_gen = s_drag.mouse_drag_gen - 1
 
     {s_stale, []} = MouseHandler.handle_drag_tick(s_drag, stale_gen)
     assert s_stale.logs_scroll_y == s_drag.logs_scroll_y
   end
 
-  test "interactive scrollbar supports thumb drag, track jump, and error mark jump", %{state: state} do
+  test "interactive scrollbar supports thumb drag, track jump, and error mark jump", %{
+    state: state
+  } do
     logs =
       for i <- 0..199 do
         msg = if i == 150, do: "ERROR database connection failed", else: "INFO ok #{i}"
@@ -611,25 +617,34 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     sb_state = %{state | logs: logs, logs_scroll_y: 0}
 
     # 1. Grab thumb at top (x=98, y=1) and drag down to y=20
-    {s_grab, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 1}, sb_state)
+    {s_grab, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 1}, sb_state)
+
     assert s_grab.scrollbar_dragging == true
     assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 98, y: 5}, s_grab) == :grabbing
 
-    {s_drag, []} = MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 98, y: 20}, s_grab)
+    {s_drag, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 98, y: 20}, s_grab)
+
     assert s_drag.logs_scroll_y > 0
 
-    {s_up, []} = MouseHandler.handle_mouse(%Mouse{kind: "up", button: "left", x: 98, y: 20}, s_drag)
+    {s_up, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "up", button: "left", x: 98, y: 20}, s_drag)
+
     assert s_up.scrollbar_dragging == false
 
     # 2. Click on error mark row (idx 150 / 200 * 26 ~= row 19 -> y = 1 + 19 = 20)
-    {s_mark, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 20}, sb_state)
+    {s_mark, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 20}, sb_state)
+
     assert is_integer(s_mark.logs_scroll_y)
     assert s_mark.logs_scroll_y in 145..155
   end
 
-  test "horizontal scroll pans logs_scroll_x only in No-Wrap mode and clamps to visible line width", %{
-    state: state
-  } do
+  test "horizontal scroll pans logs_scroll_x only in No-Wrap mode and clamps to visible line width",
+       %{
+         state: state
+       } do
     wide_logs = [%{timestamp: nil, stream: :stdout, message: String.duplicate("a", 70)}]
     wrap_state = Map.merge(state, %{logs: wide_logs, logs_wrap: true, logs_scroll_x: 0})
     shift_down = %Mouse{kind: "scroll_down", x: 50, y: 5, modifiers: ["shift"]}
@@ -641,17 +656,25 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     {panned_r, []} = MouseHandler.handle_mouse(shift_down, nowrap_state)
     assert panned_r.logs_scroll_x == 4
 
-    {panned_r2, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r)
+    {panned_r2, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r)
+
     assert panned_r2.logs_scroll_x == 8
 
     # Scrolling past max_scroll_x clamps at 12 instead of panning into blank space
-    {panned_r3, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r2)
+    {panned_r3, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r2)
+
     assert panned_r3.logs_scroll_x == 12
 
-    {panned_r4, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r3)
+    {panned_r4, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r3)
+
     assert panned_r4.logs_scroll_x == 12
 
-    {panned_l, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_left", x: 50, y: 5}, panned_r4)
+    {panned_l, []} =
+      MouseHandler.handle_mouse(%Mouse{kind: "scroll_left", x: 50, y: 5}, panned_r4)
+
     assert panned_l.logs_scroll_x == 8
   end
 
@@ -664,7 +687,9 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     assert after_scroll.logs_scroll_y == :bottom
   end
 
-  test "pointer_shape_at returns :text, :pointer, :grab, and :default appropriately", %{state: state} do
+  test "pointer_shape_at returns :text, :pointer, :grab, and :default appropriately", %{
+    state: state
+  } do
     logs = for i <- 0..99, do: %{timestamp: nil, stream: :stdout, message: "INFO #{i}"}
     s = %{state | logs: logs, logs_scroll_y: 0}
 

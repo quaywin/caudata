@@ -100,8 +100,17 @@ defmodule Caudata.UI.RowLayoutAndSelectionTest do
       highlighted = LogsSelection.apply_char_selection(spans, 0, 0, bounds, {:indexed, 24})
 
       assert LogsSelection.spans_text(highlighted) == "INFO user=alice"
-      assert Enum.any?(highlighted, &(&1.content == "O " and &1.style.fg == :green and &1.style.bg == {:indexed, 24}))
-      assert Enum.any?(highlighted, &(&1.content == "user" and &1.style.fg == :cyan and &1.style.bg == {:indexed, 24}))
+
+      assert Enum.any?(
+               highlighted,
+               &(&1.content == "O " and &1.style.fg == :green and &1.style.bg == {:indexed, 24})
+             )
+
+      assert Enum.any?(
+               highlighted,
+               &(&1.content == "user" and &1.style.fg == :cyan and &1.style.bg == {:indexed, 24})
+             )
+
       assert Enum.any?(highlighted, &(&1.content == "=alice" and &1.style.bg == nil))
     end
 
@@ -118,10 +127,14 @@ defmodule Caudata.UI.RowLayoutAndSelectionTest do
 
     test "smart_token_bounds prioritizes UUID, URL, IP, path, key=val, and word" do
       uuid = "550e8400-e29b-41d4-a716-446655440000"
-      assert LogsSelection.smart_token_bounds("id=#{uuid} ok", 6) == {3, 3 + String.length(uuid) - 1}
+
+      assert LogsSelection.smart_token_bounds("id=#{uuid} ok", 6) ==
+               {3, 3 + String.length(uuid) - 1}
 
       url = "https://example.com/a/b?x=1"
-      assert LogsSelection.smart_token_bounds("GET #{url} 200", 10) == {4, 4 + String.length(url) - 1}
+
+      assert LogsSelection.smart_token_bounds("GET #{url} 200", 10) ==
+               {4, 4 + String.length(url) - 1}
 
       assert LogsSelection.smart_token_bounds("from 10.20.30.40:8080 ok", 7) == {5, 20}
       assert LogsSelection.smart_token_bounds("path=/api/v1/users ok", 8) == {5, 17}
@@ -139,11 +152,12 @@ defmodule Caudata.UI.RowLayoutAndSelectionTest do
     end
 
     test "build_scroll_marks prioritizes error > warn > search" do
-      logs = [
-        %{is_err: false, severity: 2, message: "info"},
-        %{is_err: false, severity: 3, message: "warn"},
-        %{is_err: true, severity: 4, message: "error"}
-      ] ++ Enum.map(1..37, fn i -> %{is_err: false, severity: 2, message: "ok #{i}"} end)
+      logs =
+        [
+          %{is_err: false, severity: 2, message: "info"},
+          %{is_err: false, severity: 3, message: "warn"},
+          %{is_err: true, severity: 4, message: "error"}
+        ] ++ Enum.map(1..37, fn i -> %{is_err: false, severity: 2, message: "ok #{i}"} end)
 
       marks = LogsSelection.build_scroll_marks(logs, 10, true, fn e -> {e.is_err, e.severity} end)
       assert marks[0].kind == :error

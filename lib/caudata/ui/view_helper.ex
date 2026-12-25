@@ -43,7 +43,12 @@ defmodule Caudata.UI.ViewHelper do
     if Map.get(state, :logs_full_screen, false) do
       %Rect{x: 0, y: 0, width: 0, height: 0}
     else
-      %Rect{x: 0, y: 0, width: min(@sidebar_width, Map.get(state, :width, 80)), height: main_height}
+      %Rect{
+        x: 0,
+        y: 0,
+        width: min(@sidebar_width, Map.get(state, :width, 80)),
+        height: main_height
+      }
     end
   end
 

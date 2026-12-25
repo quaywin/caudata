@@ -49,73 +49,73 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
           row_width = max(0, box_area.width - 7)
 
           Enum.map(enabled_containers, fn container ->
-              is_selected = to_string(state.selected_container_id) == to_string(container.id)
-              prefix = if is_selected, do: "> ", else: "  "
+            is_selected = to_string(state.selected_container_id) == to_string(container.id)
+            prefix = if is_selected, do: "> ", else: "  "
 
-              is_file = ViewHelper.file_container?(container)
-              is_service = ViewHelper.service_container?(container)
+            is_file = ViewHelper.file_container?(container)
+            is_service = ViewHelper.service_container?(container)
 
-              container_image = Map.get(container, :image)
+            container_image = Map.get(container, :image)
 
-              is_launchd =
-                container_image == "launchd" or
-                  String.starts_with?(to_string(container.id), "launchd:")
+            is_launchd =
+              container_image == "launchd" or
+                String.starts_with?(to_string(container.id), "launchd:")
 
-              is_running =
-                Map.get(container, :state) == "running" or is_file or is_service
+            is_running =
+              Map.get(container, :state) == "running" or is_file or is_service
 
-              {icon, icon_color} =
-                cond do
-                  is_file -> {"📄 ", :yellow}
-                  is_launchd -> {"⚙ ", :light_blue}
-                  is_service -> {"⚙ ", :magenta}
-                  is_running -> {"🐳 ", :cyan}
-                  true -> {"🔴 ", :red}
-                end
+            {icon, icon_color} =
+              cond do
+                is_file -> {"📄 ", :yellow}
+                is_launchd -> {"⚙ ", :light_blue}
+                is_service -> {"⚙ ", :magenta}
+                is_running -> {"🐳 ", :cyan}
+                true -> {"🔴 ", :red}
+              end
 
-              fg_color =
-                cond do
-                  is_selected && focus == :containers -> :green
-                  is_selected -> :white
-                  not is_running -> :dark_gray
-                  true -> :white
-                end
+            fg_color =
+              cond do
+                is_selected && focus == :containers -> :green
+                is_selected -> :white
+                not is_running -> :dark_gray
+                true -> :white
+              end
 
-              style = %Style{
-                fg: fg_color,
-                modifiers: if(is_selected, do: [:bold], else: [])
-              }
+            style = %Style{
+              fg: fg_color,
+              modifiers: if(is_selected, do: [:bold], else: [])
+            }
 
-              ram_bytes = Map.get(container, :ram_bytes)
-              ram_text = if is_integer(ram_bytes), do: ViewHelper.format_bytes(ram_bytes)
+            ram_bytes = Map.get(container, :ram_bytes)
+            ram_text = if is_integer(ram_bytes), do: ViewHelper.format_bytes(ram_bytes)
 
-              {name_text, ram_span} =
-                if ram_text do
-                  ram_len = String.length(ram_text)
-                  name_max = max(1, row_width - ram_len - 1)
+            {name_text, ram_span} =
+              if ram_text do
+                ram_len = String.length(ram_text)
+                name_max = max(1, row_width - ram_len - 1)
 
-                  truncated =
-                    container.name
-                    |> to_string()
-                    |> String.slice(0, name_max)
+                truncated =
+                  container.name
+                  |> to_string()
+                  |> String.slice(0, name_max)
 
-                  {String.pad_trailing(truncated, name_max + 1),
-                   Span.new(ram_text, style: %Style{fg: :dark_gray})}
-                else
-                  {to_string(container.name), nil}
-                end
+                {String.pad_trailing(truncated, name_max + 1),
+                 Span.new(ram_text, style: %Style{fg: :dark_gray})}
+              else
+                {to_string(container.name), nil}
+              end
 
-              spans =
-                [
-                  Span.new(prefix, style: style),
-                  Span.new(icon, style: %Style{fg: icon_color}),
-                  Span.new(name_text, style: style)
-                ]
+            spans =
+              [
+                Span.new(prefix, style: style),
+                Span.new(icon, style: %Style{fg: icon_color}),
+                Span.new(name_text, style: style)
+              ]
 
-              spans = if ram_span, do: spans ++ [ram_span], else: spans
+            spans = if ram_span, do: spans ++ [ram_span], else: spans
 
-              Line.new(spans)
-            end)
+            Line.new(spans)
+          end)
       end
 
     total_ram_titles =

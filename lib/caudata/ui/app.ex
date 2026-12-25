@@ -1007,7 +1007,9 @@ defmodule Caudata.UI.App do
       :bottom ->
         excess_limit? = Map.get(state, :logs_fetch_limit, 1000) > 1000
         needs_unfreeze? = state.freeze
-        had_pin? = Map.get(state, :new_logs_since_pin, 0) > 0 or Map.get(state, :pinned_total_seen) != nil
+
+        had_pin? =
+          Map.get(state, :new_logs_since_pin, 0) > 0 or Map.get(state, :pinned_total_seen) != nil
 
         state =
           if had_pin? and state.mode != :selecting do

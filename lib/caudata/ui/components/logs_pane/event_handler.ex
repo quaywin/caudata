@@ -31,7 +31,11 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
     layout = ViewHelper.build_row_layout(model, displayed_logs)
     last_idx = max(0, layout.count - 1)
     cursor_idx = move_visual_line_cursor(model.visual_cursor)
-    anchor_idx = if is_tuple(model.visual_anchor), do: elem(model.visual_anchor, 0), else: model.visual_anchor
+
+    anchor_idx =
+      if is_tuple(model.visual_anchor),
+        do: elem(model.visual_anchor, 0),
+        else: model.visual_anchor
 
     case norm_key do
       # j/k or ↑/↓: move cursor line-by-line (extends selection if anchor != nil)
@@ -456,7 +460,7 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
         {Map.put(model, :notification, {"No matching lines", 25}), []}
       else
         layout = ViewHelper.build_row_layout(model, displayed_logs)
-        indices = Enum.to_list(0..(max(0, layout.count - 1)))
+        indices = Enum.to_list(0..max(0, layout.count - 1))
         jump_to_indexed_line(model, displayed_logs, indices, dir, "Match")
       end
     end
@@ -497,7 +501,8 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
     {target_idx, pos_1based} =
       case dir do
         :next ->
-          case Enum.with_index(indices, 1) |> Enum.find(fn {idx, _pos} -> idx > current_idx end) do
+          case Enum.with_index(indices, 1)
+               |> Enum.find(fn {idx, _pos} -> idx > current_idx end) do
             {idx, pos} -> {idx, pos}
             nil -> {hd(indices), 1}
           end

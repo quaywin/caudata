@@ -2373,10 +2373,7 @@ defmodule Caudata.ServerWorkerTest do
       start_supervised(
         {ServerWorker,
          {profile,
-          ssh_client: Mock,
-          enable_events: false,
-          enable_metrics: true,
-          stats_debounce_delay: 10}}
+          ssh_client: Mock, enable_events: false, enable_metrics: true, stats_debounce_delay: 10}}
       )
 
     assert_receive {:discovery_chan, list_chan}, 1000
@@ -2393,7 +2390,9 @@ defmodule Caudata.ServerWorkerTest do
     # Consume initial discovery broadcast before sending CTM sample
     assert_receive {:containers_updated, "svc-ram-server", _initial_containers}, 1000
 
-    ctm_chunk = "CTM_HDR: 8388608 4\nCTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0\n"
+    ctm_chunk =
+      "CTM_HDR: 8388608 4\nCTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0\n"
+
     send(worker_pid, {:ssh_cm, :svc_conn, {:data, stats_chan, 0, ctm_chunk}})
 
     assert_receive {:containers_updated, "svc-ram-server", containers}, 1000
@@ -2402,7 +2401,11 @@ defmodule Caudata.ServerWorkerTest do
     assert nginx.ram_text == "49MiB / 8GiB"
 
     # Adding a launchd service restarts batch stats channel with the new label
-    updated = %{profile | enabled_services: ["systemd:nginx.service", "launchd:com.example.worker"]}
+    updated = %{
+      profile
+      | enabled_services: ["systemd:nginx.service", "launchd:com.example.worker"]
+    }
+
     GenServer.cast(worker_pid, {:update_profile, updated})
 
     assert_receive {:stats_exec, _stats_chan2, cmd2}, 1000

@@ -54,7 +54,7 @@ defmodule Caudata.UI.Renderer do
       else
         [sidebar_area, logs_area] =
           Layout.split(main_content_area, :horizontal, [
-            {:length, 38},
+            {:length, Caudata.UI.ViewHelper.sidebar_width()},
             {:min, 0}
           ])
 
@@ -96,6 +96,10 @@ defmodule Caudata.UI.Renderer do
 
             state.modal_type == :level_filter ->
               [widget] = LevelFilterModal.render(state)
+              widget
+
+            state.modal_type == :log_detail ->
+              [widget] = LogsPane.render_detail_modal(state)
               widget
 
             true ->

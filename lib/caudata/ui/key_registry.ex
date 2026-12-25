@@ -55,6 +55,9 @@ defmodule Caudata.UI.KeyRegistry do
           :level_filter ->
             :level_filter
 
+          :log_detail ->
+            :log_detail
+
           :select_ssh ->
             :select_ssh
 
@@ -192,6 +195,13 @@ defmodule Caudata.UI.KeyRegistry do
           shortcut("[Esc/q]", "Close ", :red)
         ]
 
+      :log_detail ->
+        [
+          shortcut("[⇅/j/k]", "Scroll ", :cyan),
+          shortcut("[y]", "Copy ", :green),
+          shortcut("[Esc/q/Enter]", "Close ", :red)
+        ]
+
       :searching ->
         [
           shortcut("[Esc]", "Cancel ", :yellow),
@@ -199,27 +209,36 @@ defmodule Caudata.UI.KeyRegistry do
         ]
 
       :selecting ->
-        if Map.get(state, :visual_anchor) == nil do
-          [
-            shortcut("[⇅]", "Move Cursor ", :cyan),
-            shortcut("[v/Space]", "Start Selection ", :yellow),
-            shortcut("[y]", "Copy Line ", :green),
-            shortcut("[Esc]", "Exit ", :red)
-          ]
-        else
-          count =
-            case ViewHelper.get_selection_range(state) do
-              nil -> 1
-              range -> Enum.count(range)
-            end
+        cond do
+          Map.get(state, :selection_kind, :line) == :char ->
+            [
+              shortcut("[y]", "Copy Selection ", :green),
+              shortcut("[j/k]", "Switch to Line ", :cyan),
+              shortcut("[Esc]", "Exit ", :red)
+            ]
 
-          [
-            shortcut("[⇅]", "Extend Selection (#{count}L) ", :cyan),
-            shortcut("[v/Space]", "Stop Selection ", :yellow),
-            shortcut("[o]", "Swap Ends ", :magenta),
-            shortcut("[y]", "Copy Range ", :green),
-            shortcut("[Esc]", "Cancel Anchor ", :red)
-          ]
+          Map.get(state, :visual_anchor) == nil ->
+            [
+              shortcut("[⇅]", "Move Cursor ", :cyan),
+              shortcut("[v/Space]", "Start Selection ", :yellow),
+              shortcut("[y]", "Copy Line ", :green),
+              shortcut("[Esc]", "Exit ", :red)
+            ]
+
+          true ->
+            count =
+              case ViewHelper.get_selection_range(state) do
+                nil -> 1
+                range -> Enum.count(range)
+              end
+
+            [
+              shortcut("[⇅]", "Extend Selection (#{count}L) ", :cyan),
+              shortcut("[v/Space]", "Stop Selection ", :yellow),
+              shortcut("[o]", "Swap Ends ", :magenta),
+              shortcut("[y]", "Copy Range ", :green),
+              shortcut("[Esc]", "Cancel Anchor ", :red)
+            ]
         end
 
       :normal ->
@@ -238,7 +257,10 @@ defmodule Caudata.UI.KeyRegistry do
         shortcut("[s]", "Settings ", :yellow),
         shortcut("[l]", "Level ", :yellow),
         shortcut("[t]", "Time ", :magenta),
+        shortcut("[w]", if(ViewHelper.logs_wrap?(state), do: "NoWrap ", else: "Wrap "), :magenta),
         shortcut("[/]", "Filter ", :white),
+        shortcut("[e/E]", "Err ", :red),
+        shortcut("[Enter]", "Detail ", :cyan),
         shortcut("[y]", "Copy All ", :green),
         shortcut("[v]", "Select ", :cyan),
         shortcut("[⇅]", "Scroll ", :white),
@@ -256,7 +278,10 @@ defmodule Caudata.UI.KeyRegistry do
             shortcut("[l]", "Level ", :yellow),
             shortcut("[f]", "Full ", :yellow),
             shortcut("[t]", "Time ", :magenta),
+            shortcut("[w]", if(ViewHelper.logs_wrap?(state), do: "NoWrap ", else: "Wrap "), :magenta),
             shortcut("[/]", "Filter ", :white),
+            shortcut("[e/E]", "Err ", :red),
+            shortcut("[Enter]", "Detail ", :cyan),
             shortcut("[y]", "Copy ", :green),
             shortcut("[v]", "Select ", :cyan),
             shortcut("[⇅]", "Scroll ", :white),
@@ -393,6 +418,9 @@ defmodule Caudata.UI.KeyRegistry do
 
       :level_filter ->
         handle_level_filter_modal_key(key, key_data, model)
+
+      :log_detail ->
+        LogsPane.handle_detail_modal_key(key, key_data, model)
 
       _ ->
         AddServerModal.handle_key(key, key_data, model)
@@ -550,14 +578,20 @@ defmodule Caudata.UI.KeyRegistry do
         open_container_action_modal(model)
 
       :enter ->
-        if Map.get(model, :sidebar_focus, :servers) == :containers and
-             Map.get(model, :selected_container_id) do
-          open_container_action_modal(model)
-        else
-          Sidebar.handle_key(:enter, key_data, model)
+        cond do
+          Map.get(model, :active_panel, :sidebar) == :logs or
+              Map.get(model, :logs_full_screen, false) ->
+            LogsPane.handle_key(:enter, key_data, model)
+
+          Map.get(model, :sidebar_focus, :servers) == :containers and
+              Map.get(model, :selected_container_id) ->
+            open_container_action_modal(model)
+
+          true ->
+            Sidebar.handle_key(:enter, key_data, model)
         end
 
-      k when k in ["g", "G", "/", "y", "Y", "v", "V"] ->
+      k when k in ["g", "G", "/", "y", "Y", "v", "V", "e", "E", "n", "N"] ->
         LogsPane.handle_key(key, key_data, model)
 
       k when k in [:page_up, :pageup, :page_down, :pagedown] ->
@@ -568,6 +602,17 @@ defmodule Caudata.UI.KeyRegistry do
 
       k when k in ["t", "T"] ->
         {%{model | show_timestamps: not Map.get(model, :show_timestamps, false)}, []}
+
+      k when k in ["w", "W"] ->
+        new_wrap = not ViewHelper.logs_wrap?(model)
+        label = if new_wrap, do: "Line wrap enabled", else: "No-Wrap mode (Shift+wheel to pan)"
+
+        {model
+         |> Map.put(:logs_wrap, new_wrap)
+         |> Map.put(:logs_scroll_x, 0)
+         |> Map.put(:logs_scroll_y, :bottom)
+         |> Map.put(:new_logs_since_pin, 0)
+         |> Map.put(:notification, {label, 25}), []}
 
       " " ->
         if Map.get(model, :active_panel, :sidebar) == :logs or

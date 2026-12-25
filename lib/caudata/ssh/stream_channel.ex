@@ -82,7 +82,18 @@ defmodule Caudata.SSH.StreamChannel do
                   {:ok, conn_ref, channel_id, lease_ref}
 
                 {:error, reason} ->
-                  Caudata.SSH.ConnectionPool.release_connection(pool, conn_ref, lease_ref, :error)
+                  # A single channel refusal (e.g. MaxSessions) does not mean the
+                  # underlying connection is dead; only purge on connection-level errors.
+                  release_status =
+                    if match?({:open_error, _, _, _}, reason), do: :ok, else: :error
+
+                  Caudata.SSH.ConnectionPool.release_connection(
+                    pool,
+                    conn_ref,
+                    lease_ref,
+                    release_status
+                  )
+
                   {:error, reason}
               end
 

@@ -332,4 +332,52 @@ defmodule Caudata.LogStoreTest do
 
     assert Enum.map(snapshot, & &1.message) == ["t1", "plain", "t3", "t5"]
   end
+
+  test "evicts >= 16 entries cleanly via ETS select_delete" do
+    # Capacity is 5; appending 25 lines evicts 20 entries (>= 16 select_delete threshold)
+    lines = Enum.map(1..25, fn i -> "bulk #{i}" end)
+    LogStore.append_logs(TestLogStore, "source_bulk_evict", lines)
+
+    stats = LogStore.get_stats(TestLogStore, "source_bulk_evict")
+    assert stats.size == 5
+    assert stats.drop_count == 20
+
+    snapshot = LogStore.get_snapshot(TestLogStore, "source_bulk_evict")
+    assert Enum.map(snapshot, & &1.message) == ["bulk 21", "bulk 22", "bulk 23", "bulk 24", "bulk 25"]
+  end
+
+  test "prepend_logs deduplicates multi-line partial, full, and zero boundary overlaps" do
+    # Partial 2-line overlap
+    LogStore.append_logs(TestLogStore, "source_ov_multi", [
+      "2026-08-04T10:00:02Z line 2",
+      "2026-08-04T10:00:03Z line 3",
+      "2026-08-04T10:00:04Z line 4"
+    ])
+
+    LogStore.prepend_logs(TestLogStore, "source_ov_multi", [
+      "2026-08-04T10:00:01Z line 1",
+      "2026-08-04T10:00:02Z line 2",
+      "2026-08-04T10:00:03Z line 3"
+    ])
+
+    _ = LogStore.get_stats(TestLogStore, "source_ov_multi")
+    snap = LogStore.get_snapshot(TestLogStore, "source_ov_multi")
+    assert Enum.map(snap, & &1.message) == ["line 1", "line 2", "line 3", "line 4"]
+
+    # Full overlap (prepends nothing new)
+    LogStore.prepend_logs(TestLogStore, "source_ov_multi", [
+      "2026-08-04T10:00:01Z line 1",
+      "2026-08-04T10:00:02Z line 2"
+    ])
+
+    _ = LogStore.get_stats(TestLogStore, "source_ov_multi")
+    snap2 = LogStore.get_snapshot(TestLogStore, "source_ov_multi")
+    assert Enum.map(snap2, & &1.message) == ["line 1", "line 2", "line 3", "line 4"]
+
+    # Zero overlap (prepends line 0)
+    LogStore.prepend_logs(TestLogStore, "source_ov_multi", ["2026-08-04T10:00:00Z line 0"])
+    _ = LogStore.get_stats(TestLogStore, "source_ov_multi")
+    snap3 = LogStore.get_snapshot(TestLogStore, "source_ov_multi")
+    assert Enum.map(snap3, & &1.message) == ["line 0", "line 1", "line 2", "line 3", "line 4"]
+  end
 end

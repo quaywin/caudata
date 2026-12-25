@@ -726,6 +726,19 @@ defmodule Caudata.LogStore do
 
   defp delete_ets_range(_tab, _source_id, from_seq, to_seq) when from_seq > to_seq, do: :ok
 
+  defp delete_ets_range(tab, source_id, from_seq, to_seq) when to_seq - from_seq >= 16 do
+    match_spec = [
+      {
+        {{{:entry, source_id}, :"$1"}, :_},
+        [{:andalso, {:>=, :"$1", from_seq}, {:"=<", :"$1", to_seq}}],
+        [true]
+      }
+    ]
+
+    :ets.select_delete(tab, match_spec)
+    :ok
+  end
+
   defp delete_ets_range(tab, source_id, from_seq, to_seq) do
     Enum.each(from_seq..to_seq, fn seq ->
       :ets.delete(tab, {{:entry, source_id}, seq})
@@ -782,16 +795,13 @@ defmodule Caudata.LogStore do
   defp strip_boundary_overlap(backfill, []), do: backfill
 
   defp strip_boundary_overlap(backfill, existing_head) do
-    sample_size = min(100, length(existing_head))
-    backfill_tail_sample = Enum.take(backfill, -sample_size)
-    max_k = min(length(backfill_tail_sample), length(existing_head))
+    existing_len = length(existing_head)
+    sample_size = min(100, existing_len)
+    backfill_tail = Enum.take(backfill, -sample_size)
+    max_k = min(length(backfill_tail), existing_len)
+    existing_prefix = Enum.take(existing_head, max_k)
 
-    matching_k =
-      Enum.find(max_k..1//-1, 0, fn k ->
-        backfill_suffix = Enum.take(backfill_tail_sample, -k)
-        existing_prefix = Enum.take(existing_head, k)
-        lines_match?(backfill_suffix, existing_prefix)
-      end)
+    matching_k = find_overlap_k(max_k, backfill_tail, existing_prefix)
 
     if matching_k > 0 do
       Enum.drop(backfill, -matching_k)
@@ -800,12 +810,26 @@ defmodule Caudata.LogStore do
     end
   end
 
-  defp lines_match?(list1, list2) when length(list1) == length(list2) do
-    Enum.zip(list1, list2)
-    |> Enum.all?(fn {l1, l2} ->
-      l1.timestamp == l2.timestamp and l1.stream == l2.stream and l1.message == l2.message
-    end)
+  defp find_overlap_k(0, _tail, _head), do: 0
+
+  defp find_overlap_k(k, tail, head) do
+    if entries_prefix_match?(tail, head, k) do
+      k
+    else
+      # Drop 1 element from the front of tail to test suffix of length k - 1
+      case tail do
+        [_ | rest] -> find_overlap_k(k - 1, rest, head)
+        [] -> 0
+      end
+    end
   end
 
-  defp lines_match?(_, _), do: false
+  defp entries_prefix_match?(_a, _b, 0), do: true
+
+  defp entries_prefix_match?([l1 | r1], [l2 | r2], rem) do
+    l1.timestamp == l2.timestamp and l1.stream == l2.stream and l1.message == l2.message and
+      entries_prefix_match?(r1, r2, rem - 1)
+  end
+
+  defp entries_prefix_match?(_, _, _), do: false
 end

@@ -526,7 +526,7 @@ defmodule Caudata.UI.AppTest do
     assert updated_state.logs_scroll_y == :bottom
   end
 
-  test "handle_info/2 logs_updated adjusts logs_scroll_y by drop count difference when scrolled up" do
+  test "handle_info/2 logs_updated pins snapshot and counts new_logs_since_pin when scrolled up" do
     profile_id = "drop-test-server-#{System.unique_integer([:positive])}"
     source_id = profile_id
     Caudata.LogStore.clear_logs(source_id)
@@ -543,10 +543,12 @@ defmodule Caudata.UI.AppTest do
         logs: initial_logs,
         logs_scroll_y: 5,
         logs_fetch_limit: 10,
+        logs_dirty: false,
+        buffer_sizes: %{profile_id => 10},
         drop_counts: %{profile_id => 0}
     }
 
-    # Now, the LogStore gets updated with new logs, shifting the window
+    # New logs arrive in LogStore while user is scrolled up
     new_store_logs =
       Enum.map(4..13, &%{timestamp: nil, stream: :stdout, message: "log line #{&1}"})
 
@@ -557,27 +559,25 @@ defmodule Caudata.UI.AppTest do
     msg = {:logs_updated, profile_id, %{size: 10, drop_count: 3}}
     assert {:noreply, updated_state, _opts} = App.handle_info(msg, state)
 
-    # At this point (before tick), logs_scroll_y is still 5
     assert updated_state.logs_scroll_y == 5
     assert updated_state.drop_counts[profile_id] == 3
     assert updated_state.buffer_sizes[profile_id] == 10
-    assert updated_state.logs_dirty == true
+    assert updated_state.new_logs_since_pin == 3
+    assert updated_state.logs_dirty == false
 
-    # Now simulate the :tick event
+    # Tick does NOT pull ETS or shift scroll position while pinned
     assert {:noreply, ticked_state} = App.handle_info(:tick, updated_state)
-
-    # The first 3 logs are dropped from the snapshot, so scroll position is adjusted: 5 - 3 = 2
-    assert ticked_state.logs_scroll_y == 2
-    assert ticked_state.logs == new_store_logs
+    assert ticked_state.logs_scroll_y == 5
+    assert ticked_state.logs == initial_logs
+    assert ticked_state.new_logs_since_pin == 3
   end
 
-  test "when scrolled up, receiving new logs does not auto-scroll and keeps viewport stable" do
+  test "when scrolled up, receiving new logs pins snapshot with [+N new] counter until jumping to bottom with G" do
     profile_id = "stable-test-server-#{System.unique_integer([:positive])}"
     container_id = "container-1"
     source_id = "#{profile_id}/#{container_id}"
     Caudata.LogStore.clear_logs(source_id)
 
-    # Initial logs: 15 lines. Capped at 15 fetch limit.
     initial_logs = Enum.map(1..15, &%{timestamp: nil, stream: :stdout, message: "log line #{&1}"})
     Caudata.LogStore.append_logs(source_id, initial_logs)
     :sys.get_state(Caudata.LogStore)
@@ -599,16 +599,13 @@ defmodule Caudata.UI.AppTest do
     assert state1.logs_scroll_y == :bottom
 
     # 2. Scroll up by 3 lines (simulating pressing 'k')
-    # logs_height = 10 - 4 = 6
     state1 = %{state1 | height: 10}
     event_k = %ExRatatui.Event.Key{code: "k", modifiers: []}
     assert {:noreply, state_scrolled} = App.handle_event(event_k, state1)
-    # max_scroll is 15 - 6 = 9. Scrolling up by 3 steps should set it to 9 - 3 = 6.
     assert state_scrolled.logs_scroll_y == 6
     assert state_scrolled.freeze == false
 
-    # 3. Now 5 new logs are appended to LogStore (total 20 logs).
-    # Since logs_fetch_limit is 15, the new snapshot will be lines 6 to 20.
+    # 3. 5 new logs arrive while pinned
     new_store_logs =
       Enum.map(6..20, &%{timestamp: nil, stream: :stdout, message: "log line #{&1}"})
 
@@ -616,23 +613,23 @@ defmodule Caudata.UI.AppTest do
     Caudata.LogStore.append_logs(source_id, new_store_logs)
     :sys.get_state(Caudata.LogStore)
 
-    # PubSub message
+    state_scrolled = put_in(state_scrolled, [:buffer_sizes, source_id], 15)
     msg = {:logs_updated, source_id, %{size: 15, drop_count: 5}}
     assert {:noreply, state_msg, _opts} = App.handle_info(msg, state_scrolled)
-    # remains 6 before tick
     assert state_msg.logs_scroll_y == 6
-    assert state_msg.freeze == false
+    assert state_msg.new_logs_since_pin == 5
 
-    # 4. Handle tick (fetches new logs and shifts scroll position so viewport stays stable)
+    # 4. Tick keeps snapshot pinned so reading position never shifts
     assert {:noreply, state_ticked} = App.handle_info(:tick, state_msg)
-    assert state_ticked.logs == new_store_logs
-    assert state_ticked.logs_scroll_y == 1
-    assert state_ticked.freeze == false
+    assert state_ticked.logs == initial_logs
+    assert state_ticked.logs_scroll_y == 6
+    assert state_ticked.new_logs_since_pin == 5
 
-    # 5. Jump to bottom with 'G' to re-enable auto-scroll
+    # 5. Jump to bottom with 'G' clears counter and resumes live follow
     event_g = %ExRatatui.Event.Key{code: "G", modifiers: []}
     assert {:noreply, state_bottom} = App.handle_event(event_g, state_ticked)
     assert state_bottom.logs_scroll_y == :bottom
+    assert state_bottom.new_logs_since_pin == 0
     assert state_bottom.freeze == false
   end
 
@@ -1266,6 +1263,7 @@ defmodule Caudata.UI.AppTest do
         logs: initial_logs,
         logs_scroll_y: 10,
         logs_fetch_limit: 15,
+        buffer_sizes: %{source_id => 250},
         drop_counts: %{source_id => 0}
     }
 
@@ -1280,18 +1278,15 @@ defmodule Caudata.UI.AppTest do
     msg = {:logs_updated, source_id, %{size: 250, drop_count: 5}}
     assert {:noreply, updated_state, _opts} = App.handle_info(msg, state)
 
-    # Scroll remains 10 before tick
     assert updated_state.logs_scroll_y == 10
     assert updated_state.drop_counts[source_id] == 5
     assert updated_state.buffer_sizes[source_id] == 250
-    assert updated_state.logs_dirty == true
+    assert updated_state.new_logs_since_pin == 5
 
-    # Simulate :tick
+    # Tick keeps snapshot pinned while scrolled up
     assert {:noreply, ticked_state} = App.handle_info(:tick, updated_state)
-
-    # Scroll is adjusted by 5: 10 - 5 = 5
-    assert ticked_state.logs_scroll_y == 5
-    assert ticked_state.logs == new_store_logs
+    assert ticked_state.logs_scroll_y == 10
+    assert ticked_state.logs == initial_logs
   end
 
   test "handle_info/2 container_rebuilt updates selected container ID and log subscription" do
@@ -1362,7 +1357,7 @@ defmodule Caudata.UI.AppTest do
       assert visual_state.visual_cursor == 2
     end
 
-    test "entering visual select mode when scroll is at bottom keeps logs_scroll_y as integer, loads new logs without auto-scrolling on tick" do
+    test "entering visual select mode when scroll is at bottom pins snapshot so new logs do not shift selection" do
       u_id = System.unique_integer([:positive])
       profile_id = "test-server-#{u_id}"
       container_id = "container-1"
@@ -1382,6 +1377,8 @@ defmodule Caudata.UI.AppTest do
           logs: initial_logs,
           logs_fetch_limit: 10,
           height: 10,
+          buffer_sizes: %{source_id => 10},
+          drop_counts: %{source_id => 0},
           logs_scroll_y: :bottom
       }
 
@@ -1390,25 +1387,90 @@ defmodule Caudata.UI.AppTest do
       assert visual_state.mode == :selecting
       assert is_integer(visual_state.logs_scroll_y)
       assert visual_state.logs_scroll_y == 4
+      assert visual_state.visual_cursor == 9
       assert visual_state.freeze == false
 
-      # Now, new logs are appended to LogStore (total 12 logs, first 2 are dropped in 10-limit snapshot)
+      # New logs arrive in LogStore
       new_store_logs = Enum.map(3..12, &%{timestamp: nil, stream: :stdout, message: "log #{&1}"})
       Caudata.LogStore.clear_logs(source_id)
       Caudata.LogStore.append_logs(source_id, new_store_logs)
       :sys.get_state(Caudata.LogStore)
 
-      # Simulate receiving logs_updated PubSub event
       msg = {:logs_updated, source_id, %{size: 10, drop_count: 2}}
       assert {:noreply, updated_state, _opts} = App.handle_info(msg, visual_state)
+      assert updated_state.new_logs_since_pin == 2
 
-      # Tick
+      # Tick keeps snapshot and cursor completely stable during selection
       assert {:noreply, ticked_state} = App.handle_info(:tick, updated_state)
-      assert ticked_state.logs == new_store_logs
-      assert ticked_state.logs_scroll_y == 2
-      assert ticked_state.visual_cursor == 7
-      assert ticked_state.freeze == false
+      assert ticked_state.logs == initial_logs
+      assert ticked_state.logs_scroll_y == 4
+      assert ticked_state.visual_cursor == 9
+      assert ticked_state.new_logs_since_pin == 2
       assert ticked_state.mode == :selecting
+    end
+
+    test "mouse coalescing renders leading scroll immediately and coalesces burst within 16ms" do
+      {:ok, state} = App.mount(width: 100, height: 30)
+
+      logs = Enum.map(1..100, &%{timestamp: nil, stream: :stdout, message: "log #{&1}"})
+
+      state = %{
+        state
+        | selected_profile_id: "test-server",
+          selected_container_id: "c1",
+          logs: logs,
+          logs_scroll_y: 50
+      }
+
+      scroll_ev = %ExRatatui.Event.Mouse{kind: "scroll_up", button: "", x: 60, y: 10}
+
+      # 1. Leading edge renders immediately (with pointer shape transition :default -> :text)
+      assert {:noreply, s1, opts1} = App.handle_event(scroll_ev, state)
+      assert s1.logs_scroll_y == 47
+      assert Keyword.get(opts1, :render?, true) == true
+      assert Keyword.get(opts1, :pointer) == :text
+
+      # 2. Immediate follow-up scroll within 16ms is coalesced (render?: false)
+      assert {:noreply, s2, opts2} = App.handle_event(scroll_ev, s1)
+      assert s2.logs_scroll_y == 44
+      assert Keyword.get(opts2, :render?) == false
+      assert s2.flush_frame_scheduled == true
+
+      # 3. Third scroll reuses the same pending flush timer
+      assert {:noreply, s3, opts3} = App.handle_event(scroll_ev, s2)
+      assert s3.logs_scroll_y == 41
+      assert Keyword.get(opts3, :render?) == false
+
+      # 4. Flush renders trailing frame and clears flag
+      assert {:noreply, s4} = App.handle_info(:flush_ui_frame, s3)
+      assert s4.flush_frame_scheduled == false
+    end
+
+    test "mouse moved updates pointer shape without triggering redraw" do
+      {:ok, state} = App.mount(width: 100, height: 30)
+
+      move_over_logs = %ExRatatui.Event.Mouse{kind: "moved", button: "", x: 60, y: 10}
+      assert {:noreply, s1, opts1} = App.handle_event(move_over_logs, state)
+      assert Keyword.get(opts1, :render?) == false
+      assert Keyword.get(opts1, :pointer) == :text
+
+      # Moving again inside logs emits no redundant pointer opt
+      assert {:noreply, _s2, opts2} = App.handle_event(move_over_logs, s1)
+      assert opts2 == [render?: false]
+    end
+
+    test "pressing 'w' toggles wrap / no-wrap mode and resets logs_scroll_x" do
+      {:ok, state} = App.mount([])
+      assert state.logs_wrap == true
+
+      state = %{state | logs_scroll_x: 12}
+      event_w = %ExRatatui.Event.Key{code: "w", modifiers: []}
+      assert {:noreply, nowrap_state} = App.handle_event(event_w, state)
+      assert nowrap_state.logs_wrap == false
+      assert nowrap_state.logs_scroll_x == 0
+
+      assert {:noreply, wrap_state} = App.handle_event(event_w, nowrap_state)
+      assert wrap_state.logs_wrap == true
     end
 
     test "pressing 'y' in normal mode copies all logs and sets notification" do

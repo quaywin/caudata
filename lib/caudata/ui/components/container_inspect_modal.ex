@@ -23,7 +23,8 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
     server_host = (selected_profile && selected_profile.host_name) || ""
 
     {formatted_lines, total_lines, is_running} = get_inspect_info(inspect_raw, mode, server_host)
-    visible_lines = Enum.drop(formatted_lines, scroll_y)
+    inner_height = max(1, div(Map.get(state, :height, 24) * 80, 100) - 4)
+    visible_lines = Enum.slice(formatted_lines, scroll_y, inner_height)
 
     badge_status =
       if is_running do
@@ -139,12 +140,21 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
     format_inspect_data(raw_str, mode, summary)
   end
 
-  def format_inspect_data(raw_str, mode, summary) when is_binary(raw_str) do
+  def format_inspect_data(raw_str, mode, summary, parsed_json \\ :unset)
+
+  def format_inspect_data(raw_str, mode, summary, parsed_json) when is_binary(raw_str) do
     if mode == :raw do
-      case Jason.decode(raw_str) do
-        {:ok, parsed} -> format_raw_json(parsed)
-        _ -> raw_text_lines(raw_str)
-      end
+      decoded =
+        if parsed_json == :unset do
+          case Jason.decode(raw_str) do
+            {:ok, p} -> p
+            _ -> nil
+          end
+        else
+          parsed_json
+        end
+
+      if decoded != nil, do: format_raw_json(decoded), else: raw_text_lines(raw_str)
     else
       if summary do
         format_summary_lines(summary)
@@ -154,7 +164,7 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
     end
   end
 
-  def format_inspect_data(_, _mode, _summary),
+  def format_inspect_data(_, _mode, _summary, _parsed_json),
     do: [Line.new([Span.new("No inspect data available", style: %Style{fg: :red})])]
 
   defp raw_text_lines(raw_str) do
@@ -443,7 +453,7 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
     ])
   end
 
-  defp format_raw_json(parsed) do
+  def format_raw_json(parsed) do
     formatted = Jason.encode!(parsed, pretty: true)
 
     String.split(formatted, "\n")
@@ -483,7 +493,10 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
 
   defp format_time(_), do: ""
 
-  defp get_inspect_info(inspect_raw, mode, server_host) do
+  @doc """
+  Returns cached `{formatted_lines, total_lines, is_running}` for inspect modal rendering/scrolling.
+  """
+  def get_inspect_info(inspect_raw, mode, server_host) do
     Cache.fetch_latest(:container_inspect_cache, {inspect_raw, mode, server_host}, fn ->
       parsed_json =
         case Jason.decode(inspect_raw) do
@@ -493,7 +506,7 @@ defmodule Caudata.UI.Components.ContainerInspectModal do
 
       summary = if parsed_json, do: extract_summary(parsed_json, server_host), else: nil
       is_running = (summary && summary.running) || false
-      formatted_lines = format_inspect_data(inspect_raw, mode, summary)
+      formatted_lines = format_inspect_data(inspect_raw, mode, summary, parsed_json)
       total_lines = length(formatted_lines)
 
       {formatted_lines, total_lines, is_running}

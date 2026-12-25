@@ -2,6 +2,9 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
   @moduledoc """
   Handles keyboard events and state transitions for the LogsPane component.
   """
+  alias Caudata.UI.Components.LogsPane
+  alias Caudata.UI.LogsSelection
+  alias Caudata.UI.RowLayout
   alias Caudata.UI.ViewHelper
 
   @doc """
@@ -25,39 +28,64 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
   defp handle_visual_mode_key(key, key_data, model) do
     norm_key = if key == :char, do: Map.get(key_data, :char), else: key
     displayed_logs = ViewHelper.get_displayed_logs(model)
-    last_idx = max(0, length(displayed_logs) - 1)
+    layout = ViewHelper.build_row_layout(model, displayed_logs)
+    last_idx = max(0, layout.count - 1)
+    cursor_idx = move_visual_line_cursor(model.visual_cursor)
+    anchor_idx = if is_tuple(model.visual_anchor), do: elem(model.visual_anchor, 0), else: model.visual_anchor
 
     case norm_key do
       # j/k or ↑/↓: move cursor line-by-line (extends selection if anchor != nil)
       k when k in ["j", :down] ->
-        anchor = model.visual_anchor
-        new_cursor = min(model.visual_cursor + 1, last_idx)
-        new_model = %{model | visual_cursor: new_cursor, visual_anchor: anchor}
+        new_cursor = min(cursor_idx + 1, last_idx)
+
+        new_model =
+          %{
+            model
+            | visual_cursor: new_cursor,
+              visual_anchor: anchor_idx
+          }
+          |> Map.put(:selection_kind, :line)
+
         {auto_scroll_to_cursor(new_model, displayed_logs), []}
 
       k when k in ["k", :up] ->
-        anchor = model.visual_anchor
-        move_cursor_up(model, displayed_logs, anchor)
+        line_model =
+          model
+          |> Map.put(:selection_kind, :line)
+          |> Map.put(:visual_cursor, cursor_idx)
+
+        move_cursor_up(line_model, displayed_logs, anchor_idx)
 
       # v or Space: toggle selection anchor (Start / Stop selection at current cursor)
       k when k in ["v", " ", :space] ->
-        if model.visual_anchor == nil do
-          {%{model | visual_anchor: model.visual_cursor}, []}
+        if anchor_idx == nil do
+          {model
+           |> Map.put(:selection_kind, :line)
+           |> Map.put(:visual_cursor, cursor_idx)
+           |> Map.put(:visual_anchor, cursor_idx), []}
         else
-          {%{model | visual_anchor: nil}, []}
+          {model
+           |> Map.put(:selection_kind, :line)
+           |> Map.put(:visual_cursor, cursor_idx)
+           |> Map.put(:visual_anchor, nil), []}
         end
 
       k when k in ["y", "Y"] ->
         copy_selected_logs(model, displayed_logs)
 
+      :enter ->
+        open_log_detail(model)
+
       "o" ->
         # Swap anchor and cursor (Vim standard visual mode toggle end)
-        if model.visual_anchor != nil do
-          new_model = %{
-            model
-            | visual_cursor: model.visual_anchor,
-              visual_anchor: model.visual_cursor
-          }
+        if anchor_idx != nil do
+          new_model =
+            %{
+              model
+              | visual_cursor: anchor_idx,
+                visual_anchor: cursor_idx
+            }
+            |> Map.put(:selection_kind, :line)
 
           {auto_scroll_to_cursor(new_model, displayed_logs), []}
         else
@@ -70,22 +98,65 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
   end
 
   def copy_selected_logs(model, displayed_logs) do
-    case ViewHelper.get_selection_range(model) do
-      nil ->
-        case Enum.at(displayed_logs, model.visual_cursor) do
+    cond do
+      Map.get(model, :selection_kind, :line) == :char ->
+        case ViewHelper.get_char_selection_bounds(model) do
           nil ->
             {model, []}
 
-          entry ->
-            text = extract_log_text(entry)
-            copy_text_to_clipboard(text, 1, model)
+          {start_pos, end_pos} ->
+            text =
+              LogsSelection.extract_char_text(
+                displayed_logs,
+                start_pos,
+                end_pos,
+                &LogsPane.formatted_line_text/1
+              )
+
+            if text == "" do
+              {model, []}
+            else
+              {lo_idx, _} = start_pos
+              {hi_idx, _} = end_pos
+              copy_selection_text(text, hi_idx - lo_idx + 1, :char, model)
+            end
         end
 
-      range ->
-        selected_logs = Enum.slice(displayed_logs, range)
-        text = selected_logs |> Enum.map(&extract_log_text/1) |> Enum.join("\n")
-        copy_text_to_clipboard(text, Enum.count(range), model)
+      true ->
+        case ViewHelper.get_selection_range(model) do
+          nil ->
+            case Enum.at(displayed_logs, model.visual_cursor) do
+              nil ->
+                {model, []}
+
+              entry ->
+                text = extract_log_text(entry)
+                copy_text_to_clipboard(text, 1, model)
+            end
+
+          range ->
+            selected_logs = Enum.slice(displayed_logs, range)
+            text = selected_logs |> Enum.map(&extract_log_text/1) |> Enum.join("\n")
+            copy_text_to_clipboard(text, Enum.count(range), model)
+        end
     end
+  end
+
+  defp copy_selection_text(text, line_count, :char, model) do
+    notification_msg =
+      case ViewHelper.copy_to_clipboard(text) do
+        :ok ->
+          if line_count > 1 do
+            "Copied #{line_count} selected lines to clipboard!"
+          else
+            "Copied #{String.length(text)} chars to clipboard!"
+          end
+
+        {:error, _reason} ->
+          "Failed to copy to clipboard"
+      end
+
+    {%{model | notification: {notification_msg, 25}}, []}
   end
 
   defp move_cursor_up(model, displayed_logs, anchor) do
@@ -128,24 +199,19 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
   defp extract_log_text(other), do: to_string(other)
 
   defp auto_scroll_to_cursor(model, displayed_logs) do
-    inner_width = ViewHelper.get_logs_inner_width(model)
     logs_height = ViewHelper.get_logs_pane_height(model)
+    layout = ViewHelper.build_row_layout(model, displayed_logs)
 
-    raw_cursor = model.visual_cursor || 0
-    cursor_idx = max(0, min(raw_cursor, max(0, length(displayed_logs) - 1)))
+    raw_cursor =
+      case model.visual_cursor do
+        {idx, _col} when is_integer(idx) -> idx
+        idx when is_integer(idx) -> idx
+        _ -> 0
+      end
 
-    cursor_wrapped_start =
-      displayed_logs
-      |> Enum.take(cursor_idx)
-      |> Enum.reduce(0, fn line, acc ->
-        acc + ViewHelper.visual_line_count(line, inner_width)
-      end)
-
-    cursor_line_count =
-      ViewHelper.visual_line_count(Enum.at(displayed_logs, cursor_idx, ""), inner_width)
-
-    cursor_wrapped_end = cursor_wrapped_start + cursor_line_count - 1
-    max_scroll = get_max_scroll(model, displayed_logs)
+    cursor_idx = max(0, min(raw_cursor, max(0, layout.count - 1)))
+    {cursor_wrapped_start, cursor_wrapped_end} = RowLayout.log_to_row_range(layout, cursor_idx)
+    max_scroll = max(0, RowLayout.total_rows(layout) - logs_height)
 
     current_scroll =
       case model.logs_scroll_y do
@@ -192,8 +258,12 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
           max_scroll = get_max_scroll(model, displayed_logs)
 
           new_scroll = model.logs_scroll_y + scroll_step
-          new_scroll = if new_scroll >= max_scroll, do: :bottom, else: new_scroll
-          {%{model | logs_scroll_y: new_scroll}, []}
+
+          if new_scroll >= max_scroll do
+            {model |> Map.put(:logs_scroll_y, :bottom) |> Map.put(:new_logs_since_pin, 0), []}
+          else
+            {%{model | logs_scroll_y: new_scroll}, []}
+          end
         end
 
       k when k in ["k", :up] ->
@@ -246,8 +316,8 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
         end
 
       "G" ->
-        # Go to bottom of logs
-        {%{model | logs_scroll_y: :bottom}, []}
+        # Go to bottom of logs and resume live follow
+        {model |> Map.put(:logs_scroll_y, :bottom) |> Map.put(:new_logs_since_pin, 0), []}
 
       k when k in [:page_up, :pageup] ->
         if model.selected_profile_id do
@@ -284,8 +354,12 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
           max_scroll = get_max_scroll(model, displayed_logs)
 
           new_scroll = model.logs_scroll_y + logs_height
-          new_scroll = if new_scroll >= max_scroll, do: :bottom, else: new_scroll
-          {%{model | logs_scroll_y: new_scroll}, []}
+
+          if new_scroll >= max_scroll do
+            {model |> Map.put(:logs_scroll_y, :bottom) |> Map.put(:new_logs_since_pin, 0), []}
+          else
+            {%{model | logs_scroll_y: new_scroll}, []}
+          end
         end
 
       "/" ->
@@ -313,6 +387,7 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
             %{
               model
               | mode: :selecting,
+                selection_kind: :line,
                 visual_anchor: nil,
                 visual_cursor: cursor_idx
             }
@@ -326,8 +401,176 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
       "y" ->
         copy_all_logs(model)
 
+      "e" ->
+        jump_to_error(model, :next)
+
+      "E" ->
+        jump_to_error(model, :prev)
+
+      "n" ->
+        jump_to_match(model, :next)
+
+      "N" ->
+        jump_to_match(model, :prev)
+
+      :enter ->
+        open_log_detail(model)
+
       _ ->
         {model, []}
+    end
+  end
+
+  defp jump_to_error(model, dir) do
+    displayed_logs = ViewHelper.get_displayed_logs(model)
+
+    if not has_real_logs?(model, displayed_logs) do
+      {Map.put(model, :notification, {"No logs to scan", 25}), []}
+    else
+      error_indices =
+        displayed_logs
+        |> Enum.with_index()
+        |> Enum.reduce([], fn {entry, idx}, acc ->
+          {is_err, sev} = LogsPane.fast_entry_severity(entry)
+          if is_err or sev >= 4, do: [idx | acc], else: acc
+        end)
+        |> Enum.reverse()
+
+      case error_indices do
+        [] ->
+          {Map.put(model, :notification, {"No error lines found", 25}), []}
+
+        list ->
+          jump_to_indexed_line(model, displayed_logs, list, dir, "Error")
+      end
+    end
+  end
+
+  defp jump_to_match(model, dir) do
+    if ViewHelper.active_search_matcher(model) == nil do
+      {Map.put(model, :notification, {"No active filter (/ to search)", 25}), []}
+    else
+      displayed_logs = ViewHelper.get_displayed_logs(model)
+
+      if not has_real_logs?(model, displayed_logs) do
+        {Map.put(model, :notification, {"No matching lines", 25}), []}
+      else
+        layout = ViewHelper.build_row_layout(model, displayed_logs)
+        indices = Enum.to_list(0..(max(0, layout.count - 1)))
+        jump_to_indexed_line(model, displayed_logs, indices, dir, "Match")
+      end
+    end
+  end
+
+  defp jump_to_indexed_line(model, displayed_logs, indices, dir, label) do
+    layout = ViewHelper.build_row_layout(model, displayed_logs)
+    logs_height = ViewHelper.get_logs_pane_height(model)
+    max_scroll = max(0, RowLayout.total_rows(layout) - logs_height)
+
+    current_scroll =
+      case model.logs_scroll_y do
+        :bottom -> max_scroll
+        val when is_integer(val) -> val |> max(0) |> min(max_scroll)
+      end
+
+    jump_scope = {
+      label,
+      Map.get(model, :selected_container_id),
+      Map.get(model, :logs_stream_gen),
+      Map.get(model, :filter_regex, ""),
+      Map.get(model, :log_level_filter, :all),
+      layout.count
+    }
+
+    current_idx =
+      case Map.get(model, :logs_jump_state) do
+        {^jump_scope, last_scroll, last_idx} when last_scroll == model.logs_scroll_y ->
+          last_idx
+
+        _ ->
+          {idx, _off} = RowLayout.row_to_log_offset(layout, current_scroll)
+          idx
+      end
+
+    total = length(indices)
+
+    {target_idx, pos_1based} =
+      case dir do
+        :next ->
+          case Enum.with_index(indices, 1) |> Enum.find(fn {idx, _pos} -> idx > current_idx end) do
+            {idx, pos} -> {idx, pos}
+            nil -> {hd(indices), 1}
+          end
+
+        :prev ->
+          case indices
+               |> Enum.with_index(1)
+               |> Enum.reverse()
+               |> Enum.find(fn {idx, _pos} -> idx < current_idx end) do
+            {idx, pos} -> {idx, pos}
+            nil -> {List.last(indices), total}
+          end
+      end
+
+    {row_start, _row_end} = RowLayout.log_to_row_range(layout, target_idx)
+    target_scroll = row_start |> Kernel.-(1) |> max(0) |> min(max_scroll)
+
+    {final_scroll, new_since_pin} =
+      if target_scroll >= max_scroll and max_scroll == 0 do
+        {:bottom, 0}
+      else
+        {target_scroll, Map.get(model, :new_logs_since_pin, 0)}
+      end
+
+    {model
+     |> Map.put(:logs_scroll_y, final_scroll)
+     |> Map.put(:logs_jump_state, {jump_scope, final_scroll, target_idx})
+     |> Map.put(:new_logs_since_pin, new_since_pin)
+     |> Map.put(:notification, {"#{label} #{pos_1based}/#{total} (line #{target_idx + 1})", 25}),
+     []}
+  end
+
+  defp open_log_detail(model) do
+    displayed_logs = ViewHelper.get_displayed_logs(model)
+
+    if not has_real_logs?(model, displayed_logs) do
+      {Map.put(model, :notification, {"No log entry to inspect", 25}), []}
+    else
+      layout = ViewHelper.build_row_layout(model, displayed_logs)
+      logs_height = ViewHelper.get_logs_pane_height(model)
+      max_scroll = max(0, RowLayout.total_rows(layout) - logs_height)
+
+      target_idx =
+        cond do
+          model.mode == :selecting and is_integer(model.visual_cursor) ->
+            model.visual_cursor
+
+          model.mode == :selecting and is_tuple(model.visual_cursor) ->
+            elem(model.visual_cursor, 0)
+
+          model.logs_scroll_y == :bottom ->
+            max(0, layout.count - 1)
+
+          is_integer(model.logs_scroll_y) ->
+            cur = model.logs_scroll_y |> max(0) |> min(max_scroll)
+            {idx, _off} = RowLayout.row_to_log_offset(layout, cur)
+            idx
+
+          true ->
+            max(0, layout.count - 1)
+        end
+
+      entry = Enum.at(displayed_logs, target_idx)
+
+      if entry do
+        {model
+         |> Map.put(:modal_visible, true)
+         |> Map.put(:modal_type, :log_detail)
+         |> Map.put(:log_detail_entry, entry)
+         |> Map.put(:log_detail_scroll_y, 0), []}
+      else
+        {model, []}
+      end
     end
   end
 
@@ -422,4 +665,8 @@ defmodule Caudata.UI.Components.LogsPane.EventHandler do
     {idx, _offset} = ViewHelper.find_wrapped_line_offset(displayed_logs, scroll_y, inner_width)
     idx
   end
+
+  defp move_visual_line_cursor(idx) when is_integer(idx), do: idx
+  defp move_visual_line_cursor({idx, _col}) when is_integer(idx), do: idx
+  defp move_visual_line_cursor(_), do: 0
 end

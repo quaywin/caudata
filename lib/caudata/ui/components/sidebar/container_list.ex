@@ -6,6 +6,7 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
   alias ExRatatui.Text.Line
   alias ExRatatui.Text.Span
   alias ExRatatui.Widgets.Block
+  alias ExRatatui.Widgets.Block.Title
   alias ExRatatui.Widgets.Paragraph
   alias Caudata.UI.ViewHelper
 
@@ -36,10 +37,10 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
         enabled_containers == [] ->
           status = Map.get(state.statuses, selected_profile.id, :disconnected)
 
-          if status == :connected do
-            [Line.new([Span.new("  No containers found")])]
-          else
-            [Line.new([Span.new("  (Disconnected)"), Span.new("       ")])]
+          case status do
+            :connected -> [Line.new([Span.new("  No containers found")])]
+            :connecting -> [Line.new([Span.new("  (Connecting...)"), Span.new("       ")])]
+            _ -> [Line.new([Span.new("  (Disconnected)"), Span.new("       ")])]
           end
 
         true ->
@@ -47,8 +48,7 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
           # 2-cell emoji + space) so the live RAM reading stays inside the box.
           row_width = max(0, box_area.width - 7)
 
-          rows =
-            Enum.map(enabled_containers, fn container ->
+          Enum.map(enabled_containers, fn container ->
               is_selected = to_string(state.selected_container_id) == to_string(container.id)
               prefix = if is_selected, do: "> ", else: "  "
 
@@ -116,10 +116,13 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
 
               Line.new(spans)
             end)
+      end
 
-          total_line = build_total_ram_line(enabled_containers, state, selected_profile)
-
-          if total_line, do: rows ++ [total_line], else: rows
+    total_ram_titles =
+      if selected_profile && enabled_containers != [] do
+        build_total_ram_titles(enabled_containers, state, selected_profile)
+      else
+        []
       end
 
     active_panel = Map.get(state, :active_panel, :sidebar)
@@ -151,6 +154,7 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
             do: " [2] Containers / Services [ACTIVE] ",
             else: " [2] Containers / Services "
           ),
+        titles: total_ram_titles,
         borders: [:all],
         border_type: :rounded,
         border_style: %Style{fg: border_color}
@@ -174,9 +178,9 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
     end
   end
 
-  # Footer row summing the live working-set RAM of all running containers,
-  # compared against the host total when server metrics are available.
-  defp build_total_ram_line(containers, state, selected_profile) do
+  # Bottom-right border title summing the live working-set RAM of all running
+  # containers, compared against the host total when server metrics are available.
+  defp build_total_ram_titles(containers, state, selected_profile) do
     running_ram =
       containers
       |> Enum.filter(&(Map.get(&1, :state) == "running" and is_integer(Map.get(&1, :ram_bytes))))
@@ -184,7 +188,7 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
 
     case running_ram do
       [] ->
-        nil
+        []
 
       ram_list ->
         total = Enum.sum(ram_list)
@@ -192,12 +196,19 @@ defmodule Caudata.UI.Components.Sidebar.ContainerList do
 
         text =
           if is_integer(host_total) and host_total > 0 do
-            "  Σ #{ViewHelper.format_bytes(total)} / #{ViewHelper.format_bytes(host_total)}"
+            " #{ViewHelper.format_bytes(total)} / #{ViewHelper.format_bytes(host_total)} "
           else
-            "  Σ #{ViewHelper.format_bytes(total)}"
+            " #{ViewHelper.format_bytes(total)} "
           end
 
-        Line.new([Span.new(text, style: %Style{fg: :cyan})])
+        [
+          %Title{
+            content: text,
+            position: :bottom,
+            alignment: :right,
+            style: %Style{fg: :cyan}
+          }
+        ]
     end
   end
 

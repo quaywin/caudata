@@ -31,7 +31,7 @@ defmodule Caudata.UI.LogFormatterTest do
     assert msg.style.fg == :white
   end
 
-  test "wrap_spans/2 splits spans at width boundaries correctly" do
+  test "wrap_spans/2 wraps on word boundaries preserving token integrity and styles" do
     alias Caudata.UI.ViewHelper
     alias ExRatatui.Text.Span
     alias ExRatatui.Style
@@ -42,25 +42,33 @@ defmodule Caudata.UI.LogFormatterTest do
       Span.new("Hello world message", style: %Style{fg: :white})
     ]
 
-    # Total lengths: ts=20, lvl=7, msg=19. Total=46.
-    # Wrap at width = 25:
-    # Line 1 should have: ts (20) + first 5 chars of lvl ("[info") = 25
-    # Line 2 should have: rest of lvl ("] ") (2) + msg (19) = 21 (fits within 25)
+    # Word-boundary wrap at width = 25 keeps "[info]" and words intact:
+    # Line 1: "2026-06-08 12:00:00 " (20)
+    # Line 2: "[info] " (7) + "Hello world " (12) = 19
+    # Line 3: "message" (7)
     wrapped = ViewHelper.wrap_spans(spans, 25)
-    assert length(wrapped) == 2
+    assert length(wrapped) == 3
 
-    [line1, line2] = wrapped
-    assert [s1, s2] = line1
+    [line1, line2, line3] = wrapped
+    assert [s1] = line1
     assert s1.content == "2026-06-08 12:00:00 "
     assert s1.style.fg == :dark_gray
-    assert s2.content == "[info"
-    assert s2.style.fg == :green
 
-    assert [s3, s4] = line2
-    assert s3.content == "] "
-    assert s3.style.fg == :green
-    assert s4.content == "Hello world message"
+    assert [s2, s3] = line2
+    assert s2.content == "[info] "
+    assert s2.style.fg == :green
+    assert s3.content == "Hello world "
+    assert s3.style.fg == :white
+
+    assert [s4] = line3
+    assert s4.content == "message"
     assert s4.style.fg == :white
+
+    # Hard-wrap mode (word_wrap: false) still splits strictly by column width
+    hard_wrapped = Caudata.Native.wrap_spans(spans, 25, false)
+    assert length(hard_wrapped) == 2
+    assert Enum.map_join(Enum.at(hard_wrapped, 0), & &1.content) == "2026-06-08 12:00:00 [info"
+    assert Enum.map_join(Enum.at(hard_wrapped, 1), & &1.content) == "] Hello world message"
   end
 
   describe "Stage 1: JSON Log Parser" do

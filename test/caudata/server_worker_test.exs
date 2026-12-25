@@ -2331,6 +2331,86 @@ defmodule Caudata.ServerWorkerTest do
     stop_supervised(ServerWorker)
   end
 
+  test "restarts batch stats channel when enabled_services changes and applies service CTM RAM" do
+    profile =
+      Profile.new(%{
+        host_pattern: "svc-ram-server",
+        host_name: "10.0.0.85",
+        user: "root",
+        port: 22,
+        enabled_services: ["systemd:nginx.service"]
+      })
+
+    test_pid = self()
+    chan_counter = :atomics.new(1, [])
+
+    Mock
+    |> stub(:connect, fn "10.0.0.85", 22, _ -> {:ok, :svc_conn} end)
+    |> stub(:open_channel, fn :svc_conn ->
+      idx = :atomics.add_get(chan_counter, 1, 1)
+      {:ok, {:chan, idx}}
+    end)
+    |> stub(:exec, fn :svc_conn, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") ->
+          send(test_pid, {:discovery_chan, chan})
+
+        String.contains?(cmd, "caudata-batch-stats") ->
+          send(test_pid, {:stats_exec, chan, cmd})
+
+        true ->
+          :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_events: false,
+          enable_metrics: true,
+          stats_debounce_delay: 10}}
+      )
+
+    assert_receive {:discovery_chan, list_chan}, 1000
+
+    discovery_out =
+      "===DOCKER===\n===OS===\nLinux\n===SYSTEMD===\nnginx.service loaded active running nginx\n===LAUNCHD===\n"
+
+    send(worker_pid, {:ssh_cm, :svc_conn, {:data, list_chan, 0, discovery_out}})
+    send(worker_pid, {:ssh_cm, :svc_conn, {:eof, list_chan}})
+    send(worker_pid, {:ssh_cm, :svc_conn, {:closed, list_chan}})
+
+    assert_receive {:stats_exec, stats_chan, cmd1}, 1000
+    assert cmd1 =~ "nginx.service"
+    # Consume initial discovery broadcast before sending CTM sample
+    assert_receive {:containers_updated, "svc-ram-server", _initial_containers}, 1000
+
+    ctm_chunk = "CTM_HDR: 8388608 4\nCTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0\n"
+    send(worker_pid, {:ssh_cm, :svc_conn, {:data, stats_chan, 0, ctm_chunk}})
+
+    assert_receive {:containers_updated, "svc-ram-server", containers}, 1000
+    nginx = Enum.find(containers, &(&1.id == "systemd:nginx.service"))
+    assert nginx.ram_bytes == 51_380_224
+    assert nginx.ram_text == "49MiB / 8GiB"
+
+    # Adding a launchd service restarts batch stats channel with the new label
+    updated = %{profile | enabled_services: ["systemd:nginx.service", "launchd:com.example.worker"]}
+    GenServer.cast(worker_pid, {:update_profile, updated})
+
+    assert_receive {:stats_exec, _stats_chan2, cmd2}, 1000
+    assert cmd2 =~ "com.example.worker"
+
+    stop_supervised(ServerWorker)
+  end
+
   test "refresh does not spawn duplicate connect tasks while connect is in flight" do
     profile =
       Profile.new(%{
@@ -2405,7 +2485,7 @@ defmodule Caudata.ServerWorkerTest do
     stop_supervised(ServerWorker)
   end
 
-  test "pauses auto-reconnect after consecutive authentication failures to prevent lockout" do
+  test "pauses auto-reconnect after consecutive authentication failures with gentler backoff" do
     profile =
       Profile.new(%{
         host_pattern: "auth-fail-server",
@@ -2417,7 +2497,7 @@ defmodule Caudata.ServerWorkerTest do
     test_pid = self()
 
     Mock
-    |> expect(:connect, 2, fn "10.0.0.87", 22, _ ->
+    |> expect(:connect, 1, fn "10.0.0.87", 22, _ ->
       send(test_pid, :auth_attempt)
       {:error, ~c"Unable to connect using the available authentication methods"}
     end)
@@ -2429,9 +2509,338 @@ defmodule Caudata.ServerWorkerTest do
 
     assert_receive :auth_attempt, 1000
     assert_receive {:status_updated, "auth-fail-server", :connecting}, 1000
-    assert_receive :auth_attempt, 2000
+
+    # First auth failure must keep retrying with at least 2s backoff (no premature pause).
+    assert ServerWorker.get_status(worker_pid) == :connecting
+    state = :sys.get_state(worker_pid)
+    assert state.auth_failures == 1
+    assert state.reconnect_delay >= 4_000
+
+    # Failures 2..4 keep the worker in :connecting so slow SSH agent wakeups can recover.
+    for expected_failures <- 2..4 do
+      task_ref = make_ref()
+      :sys.replace_state(worker_pid, &%{&1 | conn_task_ref: task_ref})
+
+      send(
+        worker_pid,
+        {:ssh_connect_failed, task_ref,
+         ~c"Unable to connect using the available authentication methods"}
+      )
+
+      next_state = :sys.get_state(worker_pid)
+      assert next_state.status == :connecting
+      assert next_state.auth_failures == expected_failures
+      assert next_state.reconnect_timer != nil
+    end
+
+    # 5th consecutive auth failure pauses auto-reconnect to avoid lockout.
+    task_ref = make_ref()
+    :sys.replace_state(worker_pid, &%{&1 | conn_task_ref: task_ref})
+
+    send(
+      worker_pid,
+      {:ssh_connect_failed, task_ref,
+       ~c"Unable to connect using the available authentication methods"}
+    )
+
     assert_receive {:status_updated, "auth-fail-server", :disconnected}, 1000
     assert ServerWorker.get_status(worker_pid) == :disconnected
+    assert :sys.get_state(worker_pid).reconnect_timer == nil
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "discovery reconnect stays connected even when active container stream open is slow" do
+    profile =
+      Profile.new(%{
+        host_pattern: "slow-stream-reconnect-server",
+        host_name: "10.0.0.90",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, fn "10.0.0.90", 22, _ -> {:ok, :conn1} end)
+    |> expect(:open_channel, fn :conn1 ->
+      send(test_pid, :opened_list_chan1)
+      {:ok, :list_chan1}
+    end)
+    |> expect(:exec, fn :conn1, :list_chan1, _cmd -> :ok end)
+    |> expect(:open_channel, fn :conn1 -> {:ok, :log_chan1} end)
+    |> expect(:exec, fn :conn1, :log_chan1, _cmd -> :ok end)
+    |> expect(:connect, fn "10.0.0.90", 22, _ -> {:ok, :conn2} end)
+    |> expect(:open_channel, fn :conn2 ->
+      send(test_pid, :opened_list_chan2)
+      {:ok, :list_chan2}
+    end)
+    |> expect(:exec, fn :conn2, :list_chan2, _cmd -> :ok end)
+    |> expect(:open_channel, fn :conn2 ->
+      # Exceeds default 5s GenServer.call timeout to prove ServerWorker does not block or crash.
+      send(test_pid, :slow_log_open_started)
+      Process.sleep(5_200)
+      send(test_pid, :slow_log_open_finished)
+      {:ok, :log_chan2}
+    end)
+    |> expect(:exec, fn :conn2, :log_chan2, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker, {profile, ssh_client: Mock, enable_events: false, log_debounce_delay: 0}}
+      )
+
+    assert_receive :opened_list_chan1, 1000
+
+    docker_output =
+      "===DOCKER===\n{\"ID\":\"active_c1\",\"Names\":\"app\",\"Image\":\"app:v1\",\"Status\":\"Up 1m\",\"State\":\"running\"}\n===OS===\nLinux\n"
+
+    send(worker_pid, {:ssh_cm, :conn1, {:data, :list_chan1, 0, docker_output}})
+    send(worker_pid, {:ssh_cm, :conn1, {:closed, :list_chan1}})
+    assert_receive {:status_updated, "slow-stream-reconnect-server", :connected}, 1000
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "active_c1"})
+
+    # Trigger reconnect
+    send(worker_pid, {:ssh_cm, :conn1, {:closed, :conn1}})
+    assert_receive {:status_updated, "slow-stream-reconnect-server", :connecting}, 1000
+    assert_receive :opened_list_chan2, 2000
+
+    send(worker_pid, {:ssh_cm, :conn2, {:data, :list_chan2, 0, docker_output}})
+    send(worker_pid, {:ssh_cm, :conn2, {:closed, :list_chan2}})
+
+    assert_receive {:status_updated, "slow-stream-reconnect-server", :connected}, 1000
+    assert_receive :slow_log_open_started, 1000
+
+    # ServerWorker stays responsive and connected while ContainerWorker is blocked opening log stream.
+    assert ServerWorker.get_status(worker_pid) == :connected
+    assert_receive :slow_log_open_finished, 6_000
+    assert Process.alive?(worker_pid)
+    assert ServerWorker.get_status(worker_pid) == :connected
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "reconnects immediately when monitoring channel open fails with :closed after discovery" do
+    profile =
+      Profile.new(%{
+        host_pattern: "monitoring-closed-server",
+        host_name: "10.0.0.91",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, fn "10.0.0.91", 22, _ -> {:ok, :conn1} end)
+    |> expect(:open_channel, fn :conn1 ->
+      send(test_pid, :opened_list_chan1)
+      {:ok, :list_chan1}
+    end)
+    |> expect(:exec, fn :conn1, :list_chan1, _cmd -> :ok end)
+    |> expect(:open_channel, fn :conn1 -> {:error, :closed} end)
+    |> expect(:connect, fn "10.0.0.91", 22, _ ->
+      send(test_pid, :reconnected_after_closed_events)
+      {:ok, :conn2}
+    end)
+    |> stub(:open_channel, fn :conn2 -> {:ok, :chan2} end)
+    |> stub(:exec, fn :conn2, _chan, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker, {profile, ssh_client: Mock, enable_events: true, enable_metrics: false}}
+      )
+
+    assert_receive :opened_list_chan1, 1000
+    send(worker_pid, {:ssh_cm, :conn1, {:closed, :list_chan1}})
+
+    # Must not falsely broadcast :connected when events channel fails with :closed.
+    refute_receive {:status_updated, "monitoring-closed-server", :connected}, 200
+    assert_receive :reconnected_after_closed_events, 2000
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "clears conn_task_ref and reconnects when connect task is killed abnormally" do
+    profile =
+      Profile.new(%{
+        host_pattern: "task-kill-server",
+        host_name: "10.0.0.92",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, fn "10.0.0.92", 22, _ ->
+      send(test_pid, {:connect_task_pid, self()})
+      Process.sleep(5_000)
+      {:ok, :never_used}
+    end)
+    |> expect(:connect, fn "10.0.0.92", 22, _ ->
+      send(test_pid, :reconnected_after_task_kill)
+      {:ok, :conn2}
+    end)
+    |> stub(:open_channel, fn _conn -> {:ok, :chan2} end)
+    |> stub(:exec, fn _conn, _chan, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    {:ok, _worker_pid} =
+      start_supervised({ServerWorker, {profile, ssh_client: Mock, enable_events: false}})
+
+    assert_receive {:connect_task_pid, task_pid}, 1000
+    Process.exit(task_pid, :kill)
+
+    assert_receive :reconnected_after_task_kill, 2000
+    stop_supervised(ServerWorker)
+  end
+
+  test "restarts owned ConnectionPool and updates workers when pool exits abnormally" do
+    profile =
+      Profile.new(%{
+        host_pattern: "pool-restart-server",
+        host_name: "10.0.0.93",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, fn "10.0.0.93", 22, _ -> {:ok, :conn1} end)
+    |> expect(:open_channel, fn :conn1 ->
+      send(test_pid, :opened_list_chan)
+      {:ok, :list_chan}
+    end)
+    |> expect(:exec, fn :conn1, :list_chan, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker, {profile, ssh_client: Mock, use_pool: true, enable_events: false}}
+      )
+
+    assert_receive :opened_list_chan, 1000
+
+    docker_output =
+      "===DOCKER===\n{\"ID\":\"c1\",\"Names\":\"app\",\"Image\":\"app:v1\",\"Status\":\"Up 1m\",\"State\":\"running\"}\n===OS===\nLinux\n"
+
+    send(worker_pid, {:ssh_cm, :conn1, {:data, :list_chan, 0, docker_output}})
+    send(worker_pid, {:ssh_cm, :conn1, {:closed, :list_chan}})
+    Process.sleep(50)
+
+    old_pool = :sys.get_state(worker_pid).pool
+    assert is_pid(old_pool)
+    assert Process.alive?(old_pool)
+
+    Process.exit(old_pool, :kill)
+    Process.sleep(100)
+
+    new_pool = :sys.get_state(worker_pid).pool
+    assert is_pid(new_pool)
+    assert new_pool != old_pool
+    assert Process.alive?(new_pool)
+
+    assert [%{conn_ref: :conn1, is_primary: true}] =
+             Caudata.SSH.ConnectionPool.get_status(new_pool).connections
+
+    {:ok, c_pid} = Caudata.ServerSupervisor.lookup_container_worker("pool-restart-server", "c1")
+    assert :sys.get_state(c_pid).pool == new_pool
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "suspends restarted owned ConnectionPool when conn_ref is nil while connecting" do
+    profile =
+      Profile.new(%{
+        host_pattern: "pool-restart-connecting-server",
+        host_name: "10.0.0.94",
+        user: "root",
+        port: 22
+      })
+
+    Mock
+    |> expect(:connect, fn "10.0.0.94", 22, _ ->
+      Process.sleep(5_000)
+      {:ok, :never_used}
+    end)
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker, {profile, ssh_client: Mock, use_pool: true, enable_events: false}}
+      )
+
+    state = :sys.get_state(worker_pid)
+    assert state.status == :connecting
+    assert is_nil(state.conn_ref)
+    old_pool = state.pool
+
+    Process.exit(old_pool, :kill)
+    Process.sleep(100)
+
+    new_pool = :sys.get_state(worker_pid).pool
+    assert is_pid(new_pool)
+    assert new_pool != old_pool
+    assert :sys.get_state(new_pool).suspended == true
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "registers primary_conn on restarted owned ConnectionPool during discovery" do
+    profile =
+      Profile.new(%{
+        host_pattern: "pool-restart-discovery-server",
+        host_name: "10.0.0.95",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, fn "10.0.0.95", 22, _ -> {:ok, :conn1} end)
+    |> expect(:open_channel, fn :conn1 ->
+      send(test_pid, :discovery_opened)
+      {:ok, :list_chan}
+    end)
+    |> expect(:exec, fn :conn1, :list_chan, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker, {profile, ssh_client: Mock, use_pool: true, enable_events: false}}
+      )
+
+    assert_receive :discovery_opened, 1000
+
+    state = :sys.get_state(worker_pid)
+    assert state.status == :connecting
+    assert state.conn_ref == :conn1
+    old_pool = state.pool
+
+    Process.exit(old_pool, :kill)
+    Process.sleep(100)
+
+    new_pool = :sys.get_state(worker_pid).pool
+    assert is_pid(new_pool)
+    assert new_pool != old_pool
+    refute :sys.get_state(new_pool).suspended
+
+    assert [%{conn_ref: :conn1, is_primary: true}] =
+             Caudata.SSH.ConnectionPool.get_status(new_pool).connections
 
     stop_supervised(ServerWorker)
   end

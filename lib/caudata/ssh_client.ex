@@ -11,6 +11,22 @@ defmodule Caudata.SSHClient do
   @callback close(term()) :: :ok
 
   @doc """
+  Returns `true` when an SSH channel/session error indicates the underlying
+  connection itself is dead or unusable rather than a single channel refusal
+  (such as `MaxSessions` `{:open_error, ...}` or `:exec_failure`).
+  """
+  @spec connection_fatal_error?(term()) :: boolean()
+  def connection_fatal_error?({:open_error, _, _, _}), do: false
+  def connection_fatal_error?(:exec_failure), do: false
+  def connection_fatal_error?(:closed), do: true
+  def connection_fatal_error?({:exit, _}), do: true
+  def connection_fatal_error?(:enotconn), do: true
+  def connection_fatal_error?(:econnreset), do: true
+  def connection_fatal_error?(:epipe), do: true
+  def connection_fatal_error?(:timeout), do: true
+  def connection_fatal_error?(_), do: false
+
+  @doc """
   Probes an SSH connection by opening and immediately closing a temporary session channel
   with a bounded timeout. Used for liveness checks when SSH-level `:alive` is unavailable.
   """
@@ -241,35 +257,46 @@ defmodule Caudata.SSHClient do
 
     @impl true
     def close_channel(conn_ref, channel_id) do
-      try do
-        _ = :ssh_connection.send_eof(conn_ref, channel_id)
-      catch
-        _, _ -> :ok
+      # OTP :ssh_connection.send_eof/2 and close/2 call gen_statem with :infinity timeout,
+      # so skip dead connection pids and run asynchronously to avoid blocking GenServers.
+      if conn_alive?(conn_ref) do
+        Task.start(fn ->
+          try do
+            _ = :ssh_connection.send_eof(conn_ref, channel_id)
+          catch
+            _, _ -> :ok
+          end
+
+          Process.sleep(100)
+
+          try do
+            :ssh_connection.close(conn_ref, channel_id)
+          catch
+            _, _ -> :ok
+          end
+        end)
       end
-
-      Task.start(fn ->
-        Process.sleep(100)
-
-        try do
-          :ssh_connection.close(conn_ref, channel_id)
-        catch
-          _, _ -> :ok
-        end
-      end)
 
       :ok
     end
 
     @impl true
     def close(conn_ref) do
-      try do
-        :ssh.close(conn_ref)
-      catch
-        _, _ -> :ok
+      # OTP :ssh.close/1 calls ssh_connection_handler:stop/1 with :infinity timeout.
+      if conn_alive?(conn_ref) do
+        Task.start(fn ->
+          try do
+            :ssh.close(conn_ref)
+          catch
+            _, _ -> :ok
+          end
+        end)
       end
 
       :ok
     end
+
+    defp conn_alive?(conn_ref), do: is_pid(conn_ref) and Process.alive?(conn_ref)
   end
 end
 

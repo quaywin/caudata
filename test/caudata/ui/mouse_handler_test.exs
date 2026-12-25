@@ -165,25 +165,26 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     {state_down, []} = MouseHandler.handle_mouse(down_event, long_state)
     assert state_down.mode == :selecting
     assert state_down.logs_scroll_y == 0
-    assert state_down.visual_anchor == 0
-    assert state_down.visual_cursor == 0
+    assert state_down.selection_kind == :char
+    assert state_down.visual_anchor == {0, 9}
+    assert state_down.visual_cursor == {0, 9}
 
     # Drag to bottom edge (y = 11, which is inner.y + logs_height - 1 = 1 + 11 - 1 = 11)
     drag_to_bottom = %Mouse{kind: "drag", button: "left", x: 50, y: 11}
     {state_bottom, []} = MouseHandler.handle_mouse(drag_to_bottom, state_down)
-    assert state_bottom.visual_cursor == 10
+    assert elem(state_bottom.visual_cursor, 0) == 10
 
     # Drag further down past bottom (y = 13) -> scrolls logs down and extends visual_cursor
     drag_overshoot = %Mouse{kind: "drag", button: "left", x: 50, y: 13}
     {state_scrolled, []} = MouseHandler.handle_mouse(drag_overshoot, state_bottom)
     assert state_scrolled.logs_scroll_y > 0
-    assert state_scrolled.visual_cursor > state_bottom.visual_cursor
-    assert state_scrolled.visual_anchor == 0
+    assert elem(state_scrolled.visual_cursor, 0) > elem(state_bottom.visual_cursor, 0)
+    assert state_scrolled.visual_anchor == {0, 9}
 
     # Drag at bottom again -> continues scrolling down
     {state_scrolled_more, []} = MouseHandler.handle_mouse(drag_overshoot, state_scrolled)
     assert state_scrolled_more.logs_scroll_y > state_scrolled.logs_scroll_y
-    assert state_scrolled_more.visual_cursor > state_scrolled.visual_cursor
+    assert elem(state_scrolled_more.visual_cursor, 0) > elem(state_scrolled.visual_cursor, 0)
   end
 
   test "mouse drag selection auto-scrolls up when dragging past/at the top edge", %{state: state} do
@@ -199,19 +200,20 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
     {state_down, []} = MouseHandler.handle_mouse(down_event, scrolled_state)
     assert state_down.mode == :selecting
     assert state_down.logs_scroll_y == 20
-    assert state_down.visual_anchor == 24
+    assert state_down.selection_kind == :char
+    assert state_down.visual_anchor == {24, 9}
 
     # Drag to top line (y = 1)
     drag_to_top = %Mouse{kind: "drag", button: "left", x: 50, y: 1}
     {state_top, []} = MouseHandler.handle_mouse(drag_to_top, state_down)
-    assert state_top.visual_cursor == 20
+    assert elem(state_top.visual_cursor, 0) == 20
 
     # Drag past top (y = 0) -> scrolls logs up
     drag_overshoot = %Mouse{kind: "drag", button: "left", x: 50, y: 0}
     {state_scrolled, []} = MouseHandler.handle_mouse(drag_overshoot, state_top)
     assert state_scrolled.logs_scroll_y < 20
-    assert state_scrolled.visual_cursor < 20
-    assert state_scrolled.visual_anchor == 24
+    assert elem(state_scrolled.visual_cursor, 0) < 20
+    assert state_scrolled.visual_anchor == {24, 9}
   end
 
   test "mouse click on footer triggers shortcut action button", %{state: state} do
@@ -546,5 +548,130 @@ defmodule Caudata.UI.Components.LogsPane.MouseHandlerTest do
 
     assert new_state.selected_container_id == "c-10"
     assert new_state.selected_container_name == "container-10"
+  end
+
+  test "same-line char drag selects exact substring and auto-copies on release", %{state: state} do
+    # Inner x = 39, prefix_width = 2 -> text col 0 starts at x = 41
+    down = %Mouse{kind: "down", button: "left", x: 41, y: 1}
+    {s1, []} = MouseHandler.handle_mouse(down, state)
+    assert s1.selection_kind == :char
+    assert elem(s1.visual_anchor, 1) == 0
+
+    drag = %Mouse{kind: "drag", button: "left", x: 46, y: 1}
+    {s2, []} = MouseHandler.handle_mouse(drag, s1)
+    assert elem(s2.visual_cursor, 0) == elem(s1.visual_anchor, 0)
+    assert elem(s2.visual_cursor, 1) == 5
+
+    up = %Mouse{kind: "up", button: "left", x: 46, y: 1}
+    {s3, []} = MouseHandler.handle_mouse(up, s2)
+    assert s3.notification == {"Copied 6 chars to clipboard!", 25}
+  end
+
+  test "double-click selects smart UUID token and triple-click selects full line", %{state: state} do
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    logs = [%{timestamp: nil, stream: :stdout, message: "req=#{uuid} ok"}]
+    s = %{state | logs: logs, logs_scroll_y: 0}
+
+    # Text starts at x=41: "req=" is 4 chars (x=41..44), UUID starts at x=45
+    click = %Mouse{kind: "down", button: "left", x: 50, y: 1}
+    {s1, []} = MouseHandler.handle_mouse(click, s)
+    {s2, []} = MouseHandler.handle_mouse(click, s1)
+    assert s2.selection_kind == :char
+    assert s2.visual_anchor == {0, 4}
+    assert s2.visual_cursor == {0, 4 + String.length(uuid) - 1}
+    assert s2.notification == {"Copied #{String.length(uuid)} chars to clipboard!", 25}
+
+    {s3, []} = MouseHandler.handle_mouse(click, s2)
+    assert s3.selection_kind == :line
+    assert s3.visual_anchor == 0
+    assert s3.visual_cursor == 0
+    assert s3.notification == {"Copied 1 log line to clipboard!", 25}
+  end
+
+  test "stale mouse_drag_tick with mismatched generation is ignored", %{state: state} do
+    logs = for i <- 0..49, do: %{timestamp: nil, stream: :stdout, message: "Line #{i}"}
+    long_state = %{state | logs: logs, height: 15, width: 100, logs_scroll_y: 0}
+
+    {s_down, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 50, y: 1}, long_state)
+    {s_drag, []} = MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 50, y: 13}, s_down)
+    stale_gen = s_drag.mouse_drag_gen - 1
+
+    {s_stale, []} = MouseHandler.handle_drag_tick(s_drag, stale_gen)
+    assert s_stale.logs_scroll_y == s_drag.logs_scroll_y
+  end
+
+  test "interactive scrollbar supports thumb drag, track jump, and error mark jump", %{state: state} do
+    logs =
+      for i <- 0..199 do
+        msg = if i == 150, do: "ERROR database connection failed", else: "INFO ok #{i}"
+        %{timestamp: nil, stream: :stdout, message: msg}
+      end
+
+    # width=100, logs_area x=38..99, inner x=39..98 -> scrollbar at x=98, inner y=1..26 (height=26)
+    sb_state = %{state | logs: logs, logs_scroll_y: 0}
+
+    # 1. Grab thumb at top (x=98, y=1) and drag down to y=20
+    {s_grab, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 1}, sb_state)
+    assert s_grab.scrollbar_dragging == true
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 98, y: 5}, s_grab) == :grabbing
+
+    {s_drag, []} = MouseHandler.handle_mouse(%Mouse{kind: "drag", button: "left", x: 98, y: 20}, s_grab)
+    assert s_drag.logs_scroll_y > 0
+
+    {s_up, []} = MouseHandler.handle_mouse(%Mouse{kind: "up", button: "left", x: 98, y: 20}, s_drag)
+    assert s_up.scrollbar_dragging == false
+
+    # 2. Click on error mark row (idx 150 / 200 * 26 ~= row 19 -> y = 1 + 19 = 20)
+    {s_mark, []} = MouseHandler.handle_mouse(%Mouse{kind: "down", button: "left", x: 98, y: 20}, sb_state)
+    assert is_integer(s_mark.logs_scroll_y)
+    assert s_mark.logs_scroll_y in 145..155
+  end
+
+  test "horizontal scroll pans logs_scroll_x only in No-Wrap mode and clamps to visible line width", %{
+    state: state
+  } do
+    wide_logs = [%{timestamp: nil, stream: :stdout, message: String.duplicate("a", 70)}]
+    wrap_state = Map.merge(state, %{logs: wide_logs, logs_wrap: true, logs_scroll_x: 0})
+    shift_down = %Mouse{kind: "scroll_down", x: 50, y: 5, modifiers: ["shift"]}
+    {same_state, []} = MouseHandler.handle_mouse(shift_down, wrap_state)
+    assert Map.get(same_state, :logs_scroll_x, 0) == 0
+
+    # width=100 -> logs_area=62 -> inner=60 -> prefix=2 -> wrap_width=58 -> max_scroll_x = 70 - 58 = 12
+    nowrap_state = Map.merge(state, %{logs: wide_logs, logs_wrap: false, logs_scroll_x: 0})
+    {panned_r, []} = MouseHandler.handle_mouse(shift_down, nowrap_state)
+    assert panned_r.logs_scroll_x == 4
+
+    {panned_r2, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r)
+    assert panned_r2.logs_scroll_x == 8
+
+    # Scrolling past max_scroll_x clamps at 12 instead of panning into blank space
+    {panned_r3, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r2)
+    assert panned_r3.logs_scroll_x == 12
+
+    {panned_r4, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_right", x: 50, y: 5}, panned_r3)
+    assert panned_r4.logs_scroll_x == 12
+
+    {panned_l, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_left", x: 50, y: 5}, panned_r4)
+    assert panned_l.logs_scroll_x == 8
+  end
+
+  test "mouse scroll_up keeps :bottom when all logs fit in viewport (prevents accidental pin)", %{
+    state: state
+  } do
+    # state has 5 logs, height 30 -> all fit (max_scroll == 0)
+    assert state.logs_scroll_y == :bottom
+    {after_scroll, []} = MouseHandler.handle_mouse(%Mouse{kind: "scroll_up", x: 50, y: 5}, state)
+    assert after_scroll.logs_scroll_y == :bottom
+  end
+
+  test "pointer_shape_at returns :text, :pointer, :grab, and :default appropriately", %{state: state} do
+    logs = for i <- 0..99, do: %{timestamp: nil, stream: :stdout, message: "INFO #{i}"}
+    s = %{state | logs: logs, logs_scroll_y: 0}
+
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 50, y: 10}, s) == :text
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 10, y: 2}, s) == :pointer
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 5, y: 29}, s) == :pointer
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 98, y: 1}, s) == :grab
+    assert MouseHandler.pointer_shape_at(%Mouse{kind: "moved", x: 98, y: 25}, s) == :pointer
   end
 end

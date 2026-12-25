@@ -83,11 +83,15 @@ defmodule Caudata.UI.App do
       logs_stream_gen: nil,
       logs_count: 0,
       logs_scroll_y: :bottom,
+      logs_scroll_x: 0,
+      logs_wrap: true,
       logs_fetch_limit: 100,
       show_timestamps: false,
       loading_history: false,
       loading_history_ticks: 0,
       logs_len_before_history_load: 0,
+      new_logs_since_pin: 0,
+      pinned_total_seen: nil,
       statuses: %{},
       filter_regex: "",
       filter_error: false,
@@ -137,7 +141,15 @@ defmodule Caudata.UI.App do
       consecutive_key_count: 0,
       visual_anchor: nil,
       visual_cursor: nil,
+      selection_kind: :line,
       mouse_drag_auto_scroll: nil,
+      mouse_drag_gen: 0,
+      scrollbar_dragging: false,
+      scrollbar_grab_offset: 0,
+      last_click: nil,
+      last_ui_render_ms: nil,
+      flush_frame_scheduled: false,
+      pointer_shape: :default,
       notification: nil,
       tick_scheduled: false,
       container_action_modal_selected_index: 0,
@@ -174,7 +186,15 @@ defmodule Caudata.UI.App do
 
   @impl true
   def handle_event(%ExRatatui.Event.Resize{width: w, height: h}, state) do
-    {:noreply, %{state | width: w, height: h}}
+    new_state =
+      state
+      |> Map.put(:width, w)
+      |> Map.put(:height, h)
+      |> Map.put(:scrollbar_dragging, false)
+      |> Map.put(:flush_frame_scheduled, false)
+      |> Map.put(:last_ui_render_ms, System.monotonic_time(:millisecond))
+
+    {:noreply, new_state}
   end
 
   def handle_event(%ExRatatui.Event.Key{code: code, modifiers: modifiers}, state) do
@@ -210,9 +230,37 @@ defmodule Caudata.UI.App do
     |> process_key_event_result(state)
   end
 
+  def handle_event(%ExRatatui.Event.Mouse{kind: "moved"} = mouse, state) do
+    new_shape = Caudata.UI.Components.LogsPane.MouseHandler.pointer_shape_at(mouse, state)
+    old_shape = Map.get(state, :pointer_shape, :default)
+
+    if new_shape != old_shape do
+      {:noreply, Map.put(state, :pointer_shape, new_shape), render?: false, pointer: new_shape}
+    else
+      {:noreply, state, render?: false}
+    end
+  end
+
   def handle_event(%ExRatatui.Event.Mouse{} = mouse, state) do
-    Caudata.UI.Components.LogsPane.MouseHandler.handle_mouse(mouse, state)
-    |> process_key_event_result(state)
+    old_shape = Map.get(state, :pointer_shape, :default)
+
+    result =
+      Caudata.UI.Components.LogsPane.MouseHandler.handle_mouse(mouse, state)
+      |> process_key_event_result(state)
+
+    case result do
+      {:noreply, new_state} ->
+        new_shape = Caudata.UI.Components.LogsPane.MouseHandler.pointer_shape_at(mouse, new_state)
+        new_state = Map.put(new_state, :pointer_shape, new_shape)
+
+        coalescible? =
+          mouse.kind in ["scroll_up", "scroll_down", "scroll_left", "scroll_right", "drag"]
+
+        maybe_coalesce_mouse_render(new_state, old_shape, new_shape, coalescible?)
+
+      other ->
+        other
+    end
   end
 
   def handle_event(_event, state) do
@@ -292,14 +340,10 @@ defmodule Caudata.UI.App do
                 end
 
               vc =
-                if new_state.mode == :selecting and new_state.visual_cursor != nil,
-                  do: new_state.visual_cursor + m_displayed,
-                  else: new_state.visual_cursor
+                shift_visual_pos(new_state.mode, new_state.visual_cursor, m_displayed)
 
               va =
-                if new_state.mode == :selecting and new_state.visual_anchor != nil,
-                  do: new_state.visual_anchor + m_displayed,
-                  else: new_state.visual_anchor
+                shift_visual_pos(new_state.mode, new_state.visual_anchor, m_displayed)
 
               {new_logs, win_meta.first_seq, win_meta.last_seq, win_meta.gen, new_count,
                new_scroll, vc, va}
@@ -451,9 +495,15 @@ defmodule Caudata.UI.App do
             {state.selected_container_id, state.selected_container_name, state.logs_scroll_y}
           end
 
-        # If logs are dirty or we are loading history, fetch latest snapshot from LogStore
+        # Auto-pin snapshot when scrolled up or actively selecting so live logs do not
+        # thrash ETS reads or shift the user's text selection.
+        pinned? =
+          not state.loading_history and
+            (is_integer(logs_scroll_y) or state.mode == :selecting)
+
+        # If logs are dirty (and not pinned) or we are loading history, fetch latest snapshot
         {new_logs, new_first_seq, new_last_seq, new_stream_gen, new_count, logs_dirty} =
-          if state.selected_profile_id && not state.freeze &&
+          if state.selected_profile_id && not state.freeze && not pinned? &&
                (state.logs_dirty or state.loading_history) do
             source_id =
               if selected_container_id do
@@ -531,15 +581,8 @@ defmodule Caudata.UI.App do
                   end
 
                 # Adjust visual cursor/anchor by the number of newly prepended logs
-                vc =
-                  if state.mode == :selecting and state.visual_cursor != nil,
-                    do: state.visual_cursor + m_displayed,
-                    else: state.visual_cursor
-
-                va =
-                  if state.mode == :selecting and state.visual_anchor != nil,
-                    do: state.visual_anchor + m_displayed,
-                    else: state.visual_anchor
+                vc = shift_visual_pos(state.mode, state.visual_cursor, m_displayed)
+                va = shift_visual_pos(state.mode, state.visual_anchor, m_displayed)
 
                 {new_logs, new_first_seq, new_last_seq, new_stream_gen, new_count, false,
                  new_scroll, vc, va}
@@ -557,55 +600,14 @@ defmodule Caudata.UI.App do
                  logs_scroll_y, state.visual_cursor, state.visual_anchor}
             end
           else
-            needs_shift? = is_integer(logs_scroll_y) or not is_nil(state.visual_cursor)
-
-            {new_scroll, new_cursor, new_anchor} =
-              if needs_shift? do
-                inner_width = ViewHelper.get_logs_inner_width(state)
-
-                raw_shift =
-                  case {Map.get(state, :logs_stream_gen), new_stream_gen,
-                        Map.get(state, :logs_first_seq), new_first_seq} do
-                    {gen, gen, old_seq, cur_seq}
-                    when not is_nil(gen) and is_integer(old_seq) and is_integer(cur_seq) and
-                           cur_seq >= old_seq ->
-                      min(cur_seq - old_seq, Map.get(state, :logs_count) || length(state.logs))
-
-                    _ ->
-                      ViewHelper.find_overlap_index(state.logs, new_logs) || 0
-                  end
-
-                scroll =
-                  case logs_scroll_y do
-                    :bottom ->
-                      if state.mode == :selecting do
-                        ViewHelper.get_max_scroll(state, state.logs)
-                      else
-                        :bottom
-                      end
-
-                    val when is_integer(val) ->
-                      shift =
-                        state.logs
-                        |> Enum.take(raw_shift)
-                        |> ViewHelper.count_wrapped_lines(inner_width)
-
-                      max(0, val - shift)
-                  end
-
-                cursor =
-                  if state.visual_cursor, do: max(0, state.visual_cursor - raw_shift), else: nil
-
-                anchor =
-                  if state.visual_anchor, do: max(0, state.visual_anchor - raw_shift), else: nil
-
-                {scroll, cursor, anchor}
-              else
-                {:bottom, nil, nil}
-              end
-
-            {new_logs, new_first_seq, new_last_seq, new_stream_gen, new_count, false, new_scroll,
-             new_cursor, new_anchor}
+            if pinned? do
+              {state.logs, Map.get(state, :logs_first_seq), Map.get(state, :logs_last_seq),
+               Map.get(state, :logs_stream_gen), Map.get(state, :logs_count, 0), false,
+               logs_scroll_y, state.visual_cursor, state.visual_anchor}
+            else
+              {new_logs, new_first_seq, new_last_seq, new_stream_gen, new_count, false, :bottom,
+               nil, nil}
+            end
           end
 
         # Decrement notification tick if active
@@ -745,11 +747,34 @@ defmodule Caudata.UI.App do
 
       {:logs_updated, source_id, %{size: size, drop_count: drops}} ->
         current_src = current_source_id(state)
-        logs_dirty = state.logs_dirty || source_id == current_src
+        is_current? = source_id == current_src
+        pinned? = is_integer(state.logs_scroll_y) or state.mode == :selecting
+
+        {new_since_pin, pinned_total_seen} =
+          if is_current? and pinned? do
+            prev_total =
+              case Map.get(state, :pinned_total_seen) do
+                val when is_integer(val) ->
+                  val
+
+                nil ->
+                  Map.get(state.buffer_sizes, source_id, 0) +
+                    Map.get(state.drop_counts, source_id, 0)
+              end
+
+            cur_total = size + drops
+            delta = max(0, cur_total - prev_total)
+            {Map.get(state, :new_logs_since_pin, 0) + delta, cur_total}
+          else
+            {0, nil}
+          end
+
+        logs_dirty = state.logs_dirty || (is_current? and not pinned?)
 
         tick_scheduled =
-          if logs_dirty and not state.freeze and not Map.get(state, :tick_scheduled, false) do
-            Process.send_after(self(), :tick, 100)
+          if is_current? and not pinned? and not state.freeze and
+               not Map.get(state, :tick_scheduled, false) do
+            Process.send_after(self(), :tick, 33)
             true
           else
             Map.get(state, :tick_scheduled, false)
@@ -760,7 +785,9 @@ defmodule Caudata.UI.App do
           | buffer_sizes: Map.put(state.buffer_sizes, source_id, size),
             drop_counts: Map.put(state.drop_counts, source_id, drops),
             logs_dirty: logs_dirty,
-            tick_scheduled: tick_scheduled
+            tick_scheduled: tick_scheduled,
+            new_logs_since_pin: new_since_pin,
+            pinned_total_seen: pinned_total_seen
         }
 
         {:noreply, new_state, render?: false}
@@ -872,6 +899,18 @@ defmodule Caudata.UI.App do
       :toggle_freeze ->
         {:noreply, %{state | freeze: not state.freeze}}
 
+      :flush_ui_frame ->
+        now = System.monotonic_time(:millisecond)
+
+        {:noreply,
+         state
+         |> Map.put(:flush_frame_scheduled, false)
+         |> Map.put(:last_ui_render_ms, now)}
+
+      {:mouse_drag_tick, gen} ->
+        Caudata.UI.Components.LogsPane.MouseHandler.handle_drag_tick(state, gen)
+        |> process_key_event_result(state)
+
       :mouse_drag_tick ->
         Caudata.UI.Components.LogsPane.MouseHandler.handle_drag_tick(state)
         |> process_key_event_result(state)
@@ -922,6 +961,14 @@ defmodule Caudata.UI.App do
       :bottom ->
         excess_limit? = Map.get(state, :logs_fetch_limit, 1000) > 1000
         needs_unfreeze? = state.freeze
+        had_pin? = Map.get(state, :new_logs_since_pin, 0) > 0 or Map.get(state, :pinned_total_seen) != nil
+
+        state =
+          if had_pin? and state.mode != :selecting do
+            %{state | new_logs_since_pin: 0, pinned_total_seen: nil}
+          else
+            state
+          end
 
         if excess_limit? or needs_unfreeze? do
           state = %{
@@ -932,7 +979,7 @@ defmodule Caudata.UI.App do
           }
 
           if not Map.get(state, :tick_scheduled, false) do
-            Process.send_after(self(), :tick, 100)
+            Process.send_after(self(), :tick, 33)
             %{state | tick_scheduled: true}
           else
             state
@@ -960,8 +1007,17 @@ defmodule Caudata.UI.App do
           Phoenix.PubSub.subscribe(Caudata.PubSub, "logs:#{new_source}")
         end
 
-        # Force log fetch and reset scroll/freeze on source change
-        %{new_state | logs_dirty: true, freeze: false, logs_scroll_y: :bottom}
+        # Force log fetch and reset scroll/freeze/pin on source change
+        %{
+          new_state
+          | logs_dirty: true,
+            freeze: false,
+            logs_scroll_y: :bottom,
+            logs_scroll_x: 0,
+            new_logs_since_pin: 0,
+            pinned_total_seen: nil,
+            scrollbar_dragging: false
+        }
       else
         new_state
       end
@@ -1041,6 +1097,65 @@ defmodule Caudata.UI.App do
   @impl true
   def render(state, frame) do
     Renderer.render(state, frame)
+  end
+
+  defp shift_visual_pos(:selecting, {idx, col}, delta) when is_integer(idx) do
+    {max(0, idx + delta), col}
+  end
+
+  defp shift_visual_pos(:selecting, idx, delta) when is_integer(idx) do
+    max(0, idx + delta)
+  end
+
+  defp shift_visual_pos(_mode, pos, _delta), do: pos
+
+  defp maybe_coalesce_mouse_render(new_state, old_shape, new_shape, true) do
+    now = System.monotonic_time(:millisecond)
+    last_render = Map.get(new_state, :last_ui_render_ms)
+
+    if is_nil(last_render) or now - last_render >= 16 do
+      updated =
+        new_state
+        |> Map.put(:last_ui_render_ms, now)
+        |> Map.put(:flush_frame_scheduled, false)
+
+      if new_shape != old_shape do
+        {:noreply, updated, pointer: new_shape}
+      else
+        {:noreply, updated}
+      end
+    else
+      elapsed = max(0, now - last_render)
+
+      updated =
+        if Map.get(new_state, :flush_frame_scheduled, false) do
+          new_state
+        else
+          Process.send_after(self(), :flush_ui_frame, max(1, 16 - elapsed))
+          Map.put(new_state, :flush_frame_scheduled, true)
+        end
+
+      if new_shape != old_shape do
+        {:noreply, updated, render?: false, pointer: new_shape}
+      else
+        {:noreply, updated, render?: false}
+      end
+    end
+  end
+
+  defp maybe_coalesce_mouse_render(new_state, old_shape, new_shape, false) do
+    now = System.monotonic_time(:millisecond)
+
+    updated =
+      new_state
+      |> Map.put(:last_ui_render_ms, now)
+      |> Map.put(:flush_frame_scheduled, false)
+
+    if new_shape != old_shape do
+      {:noreply, updated, pointer: new_shape}
+    else
+      {:noreply, updated}
+    end
   end
 
   defp window_count(%{first_seq: first_seq, last_seq: last_seq})

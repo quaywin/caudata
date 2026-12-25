@@ -19,6 +19,7 @@ defmodule Caudata.UI.Components.HelpModal do
        {"s / S", "Open Global Settings modal"},
        {"f / F", "Toggle Fullscreen Logs view"},
        {"t / T", "Toggle log timestamps"},
+       {"w / W", "Toggle Wrap / No-Wrap mode (Shift/Alt+wheel pans horizontally)"},
        {"? ", "Toggle this Help modal"},
        {"q / Ctrl+C", "Quit Caudata"}
      ]},
@@ -40,7 +41,12 @@ defmodule Caudata.UI.Components.HelpModal do
        {"PageUp / PageDown", "Scroll logs page-by-page"},
        {"l / L", "Open Log Level filter modal (hl standard)"},
        {"/", "Enter Live Regex Filter search mode"},
+       {"n / N", "Jump to next / previous search match"},
+       {"e / E", "Jump to next / previous error log line"},
+       {"Enter", "Open pretty-printed JSON / log detail popup"},
        {"v / V", "Enter Visual Selection mode (extend selection with j/k)"},
+       {"Mouse Drag / 2x / 3x", "Select chars, smart token (UUID/IP/URL), or full line & auto-copy"},
+       {"Scrollbar", "Drag thumb to scrub, click error/warn/search mark to jump"},
        {"y / Y", "Copy all displayed logs (or selected lines) to clipboard"},
        {"Esc", "Clear active filter regex / exit visual mode"}
      ]},

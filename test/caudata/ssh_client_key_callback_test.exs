@@ -95,4 +95,46 @@ defmodule Caudata.SSHClient.KeyCallbackTest do
     assert KeyCallback.is_host_key(nil, nil, nil, nil, nil) == true
     assert KeyCallback.add_host_key(nil, nil, nil, nil) == :ok
   end
+
+  test "SSHClient.connection_fatal_error?/1 distinguishes connection loss from channel refusals" do
+    assert Caudata.SSHClient.connection_fatal_error?(:closed)
+    assert Caudata.SSHClient.connection_fatal_error?({:exit, :noproc})
+    assert Caudata.SSHClient.connection_fatal_error?(:enotconn)
+    assert Caudata.SSHClient.connection_fatal_error?(:econnreset)
+    assert Caudata.SSHClient.connection_fatal_error?(:epipe)
+    assert Caudata.SSHClient.connection_fatal_error?(:timeout)
+
+    refute Caudata.SSHClient.connection_fatal_error?(
+             {:open_error, 1, ~c"administratively prohibited", ~c""}
+           )
+
+    refute Caudata.SSHClient.connection_fatal_error?(:exec_failure)
+    refute Caudata.SSHClient.connection_fatal_error?(:unknown_error)
+  end
+
+  test "Native close_channel/2 and close/1 return immediately on an unresponsive connection handler" do
+    hung_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    on_exit(fn -> send(hung_pid, :stop) end)
+
+    {close_ch_us, :ok} =
+      :timer.tc(fn -> Caudata.SSHClient.Native.close_channel(hung_pid, 1) end)
+
+    {close_conn_us, :ok} = :timer.tc(fn -> Caudata.SSHClient.Native.close(hung_pid) end)
+
+    assert close_ch_us < 100_000
+    assert close_conn_us < 100_000
+
+    dead_pid = spawn(fn -> :ok end)
+    ref = Process.monitor(dead_pid)
+    assert_receive {:DOWN, ^ref, :process, ^dead_pid, _}, 500
+
+    assert :ok = Caudata.SSHClient.Native.close_channel(dead_pid, 1)
+    assert :ok = Caudata.SSHClient.Native.close(dead_pid)
+  end
 end

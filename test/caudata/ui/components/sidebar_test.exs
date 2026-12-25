@@ -246,9 +246,10 @@ defmodule Caudata.UI.Components.SidebarTest do
     assert String.contains?(rendered_text, "45.0 KB/s")
   end
 
-  test "ContainerList fits right-aligned RAM within box width and renders total RAM footer", %{
-    state: state
-  } do
+  test "ContainerList fits right-aligned RAM within box width and shows total RAM on bottom-right border",
+       %{
+         state: state
+       } do
     box_area = %Rect{x: 0, y: 0, width: 30, height: 6}
 
     containers = [
@@ -279,16 +280,24 @@ defmodule Caudata.UI.Components.SidebarTest do
 
     {widget, _} = Caudata.UI.Components.Sidebar.ContainerList.render(state, box_area)
 
-    assert length(widget.text) == 3
+    assert length(widget.text) == 2
 
-    [row1, row2, footer] =
+    [row1, row2] =
       Enum.map(widget.text, fn line ->
         Enum.map_join(line.spans, "", & &1.content)
       end)
 
     assert String.ends_with?(row1, "90MiB")
     assert String.ends_with?(row2, "200MiB")
-    assert String.contains?(footer, "Σ 290MiB / 8GiB")
+
+    assert [
+             %ExRatatui.Widgets.Block.Title{
+               content: " 290MiB / 8GiB ",
+               position: :bottom,
+               alignment: :right,
+               style: %ExRatatui.Style{fg: :cyan}
+             }
+           ] = widget.block.titles
 
     # 2 borders + 2 prefix + 3 cols (emoji + space); inner width is width - 2.
     # String.length counts the emoji as 1 codepoint, so display width is len + 1.
@@ -297,8 +306,10 @@ defmodule Caudata.UI.Components.SidebarTest do
     assert String.length(row2) + 1 <= inner_width
   end
 
-  test "ContainerList footer line is included in scroll_y and scrollbar", %{state: state} do
-    containers =
+  test "ContainerList total RAM border title does not consume a scrollable content row", %{
+    state: state
+  } do
+    containers4 =
       Enum.map(1..4, fn i ->
         %{
           id: "c-#{i}",
@@ -309,21 +320,55 @@ defmodule Caudata.UI.Components.SidebarTest do
         }
       end)
 
-    # inner_height = 6 - 2 = 4; with 4 containers + 1 footer line = 5 rows,
-    # selecting the last container must scroll to show the footer row and show scrollbar.
+    # inner_height = 6 - 2 = 4; 4 containers fit without scrolling or scrollbar.
     box_area = %Rect{x: 0, y: 0, width: 38, height: 6}
 
-    state = %{
+    state4 = %{
       state
       | selected_container_id: "c-4",
-        containers: %{"test-server" => containers},
+        containers: %{"test-server" => containers4},
         metrics: %{}
     }
 
-    widgets = Caudata.UI.Components.Sidebar.ContainerList.render(state, box_area)
-    assert [{widget, _}, {scrollbar, _}] = widgets
-    assert widget.scroll == {1, 0}
+    {widget4, _} = Caudata.UI.Components.Sidebar.ContainerList.render(state4, box_area)
+    assert widget4.scroll == {0, 0}
+    assert [%{content: " 400MiB ", position: :bottom, alignment: :right}] = widget4.block.titles
+
+    # 5 containers overflow inner_height = 4 by 1 row and keep total RAM pinned.
+    containers5 =
+      containers4 ++
+        [%{id: "c-5", name: "app-5", image: "nginx", state: "running", ram_bytes: 104_857_600}]
+
+    state5 = %{state4 | selected_container_id: "c-5", containers: %{"test-server" => containers5}}
+
+    assert [{widget5, _}, {scrollbar, _}] =
+             Caudata.UI.Components.Sidebar.ContainerList.render(state5, box_area)
+
+    assert widget5.scroll == {1, 0}
     assert scrollbar.content_length == 1
     assert scrollbar.position == 1
+    assert [%{content: " 500MiB ", position: :bottom, alignment: :right}] = widget5.block.titles
+  end
+
+  test "ContainerList displays Connecting when empty and server is connecting", %{state: state} do
+    box_area = %Rect{x: 0, y: 0, width: 38, height: 6}
+
+    connecting_state = %{state | statuses: %{"test-server" => :connecting}}
+    {widget, _} = Caudata.UI.Components.Sidebar.ContainerList.render(connecting_state, box_area)
+
+    text =
+      Enum.map_join(widget.text, "\n", fn line -> Enum.map_join(line.spans, "", & &1.content) end)
+
+    assert String.contains?(text, "(Connecting...)")
+
+    disconnected_state = %{state | statuses: %{"test-server" => :disconnected}}
+
+    {widget2, _} =
+      Caudata.UI.Components.Sidebar.ContainerList.render(disconnected_state, box_area)
+
+    text2 =
+      Enum.map_join(widget2.text, "\n", fn line -> Enum.map_join(line.spans, "", & &1.content) end)
+
+    assert String.contains?(text2, "(Disconnected)")
   end
 end

@@ -4,6 +4,53 @@ defmodule Caudata.UI.ViewHelper do
   """
   alias ExRatatui.Layout.Rect
   alias Caudata.UI.Cache
+  alias Caudata.UI.RowLayout
+
+  @sidebar_width 38
+
+  @doc """
+  Single source of truth for the sidebar panel width in columns.
+  """
+  def sidebar_width, do: @sidebar_width
+
+  @doc """
+  Computes the outer rectangle for the logs pane based on terminal size and fullscreen state.
+  """
+  def logs_area_rect(state) do
+    width = Map.get(state, :width, 80)
+    height = Map.get(state, :height, 24)
+    main_height = max(1, height - 2)
+
+    if Map.get(state, :logs_full_screen, false) do
+      %Rect{x: 0, y: 0, width: width, height: main_height}
+    else
+      %Rect{
+        x: @sidebar_width,
+        y: 0,
+        width: max(0, width - @sidebar_width),
+        height: main_height
+      }
+    end
+  end
+
+  @doc """
+  Computes the outer rectangle for the sidebar panel.
+  """
+  def sidebar_area_rect(state) do
+    height = Map.get(state, :height, 24)
+    main_height = max(1, height - 2)
+
+    if Map.get(state, :logs_full_screen, false) do
+      %Rect{x: 0, y: 0, width: 0, height: 0}
+    else
+      %Rect{x: 0, y: 0, width: min(@sidebar_width, Map.get(state, :width, 80)), height: main_height}
+    end
+  end
+
+  @doc """
+  Returns whether soft-wrapping is enabled for the logs pane (defaults to `true`).
+  """
+  def logs_wrap?(state), do: Map.get(state, :logs_wrap, true)
 
   @doc """
   Computes the inner rectangle for a widget pane by subtracting borders.
@@ -299,6 +346,48 @@ defmodule Caudata.UI.ViewHelper do
     end)
   end
 
+  @doc """
+  Returns the active positive search matcher (`%Regex{}`, literal non-empty binary,
+  or `nil` when inactive, invalid, or negated with `!`).
+  """
+  def active_search_matcher(model) do
+    raw = Map.get(model, :filter_regex, "")
+
+    if raw == "" or Map.get(model, :filter_error, false) or String.starts_with?(raw, "!") do
+      nil
+    else
+      if regex_metachars?(raw) do
+        Cache.fetch_latest(:compiled_filter_regex, raw, fn ->
+          case Regex.compile(raw) do
+            {:ok, compiled} -> compiled
+            _ -> nil
+          end
+        end)
+      else
+        raw
+      end
+    end
+  end
+
+  defp regex_metachars?(query) do
+    String.contains?(query, [
+      ".",
+      "\\",
+      "^",
+      "$",
+      "*",
+      "+",
+      "?",
+      "(",
+      ")",
+      "[",
+      "]",
+      "{",
+      "}",
+      "|"
+    ])
+  end
+
   defp do_get_displayed_logs(model) do
     level_filter = Map.get(model, :log_level_filter, :all)
 
@@ -323,21 +412,7 @@ defmodule Caudata.UI.ViewHelper do
         if query == "" do
           level_filtered_logs
         else
-          if String.contains?(query, [
-               "\\",
-               "^",
-               "$",
-               "*",
-               "+",
-               "?",
-               "(",
-               ")",
-               "[",
-               "]",
-               "{",
-               "}",
-               "|"
-             ]) do
+          if regex_metachars?(query) do
             re =
               Cache.fetch_latest(:compiled_filter_regex, query, fn ->
                 case Regex.compile(query) do
@@ -358,17 +433,59 @@ defmodule Caudata.UI.ViewHelper do
               level_filtered_logs
             end
           else
-            Enum.filter(level_filtered_logs, fn
-              %{message: msg} ->
-                if is_negative,
-                  do: not String.contains?(msg, query),
-                  else: String.contains?(msg, query)
+            first_seq = Map.get(model, :logs_first_seq)
+            last_seq = Map.get(model, :logs_last_seq)
 
-              line when is_binary(line) ->
-                if is_negative,
-                  do: not String.contains?(line, query),
-                  else: String.contains?(line, query)
-            end)
+            narrow_cache_scope =
+              if is_integer(first_seq) and is_integer(last_seq) do
+                {
+                  Map.get(model, :selected_profile_id),
+                  Map.get(model, :selected_container_id),
+                  Map.get(model, :logs_stream_gen),
+                  first_seq,
+                  last_seq,
+                  level_filter
+                }
+              else
+                nil
+              end
+
+            # Narrowing incremental search: when typing forward (e.g. "err" -> "erro"),
+            # filter the previous matched subset instead of re-scanning all 10k lines.
+            source_base =
+              if is_negative or is_nil(narrow_cache_scope) do
+                level_filtered_logs
+              else
+                case Process.get(:narrow_search_cache) do
+                  {^narrow_cache_scope, prev_query, prev_results}
+                  when is_binary(prev_query) and prev_query != "" ->
+                    if String.starts_with?(query, prev_query),
+                      do: prev_results,
+                      else: level_filtered_logs
+
+                  _ ->
+                    level_filtered_logs
+                end
+              end
+
+            results =
+              Enum.filter(source_base, fn
+                %{message: msg} ->
+                  if is_negative,
+                    do: not String.contains?(msg, query),
+                    else: String.contains?(msg, query)
+
+                line when is_binary(line) ->
+                  if is_negative,
+                    do: not String.contains?(line, query),
+                    else: String.contains?(line, query)
+              end)
+
+            if not is_negative and not is_nil(narrow_cache_scope) do
+              Process.put(:narrow_search_cache, {narrow_cache_scope, query, results})
+            end
+
+            results
           end
         end
       else
@@ -430,8 +547,6 @@ defmodule Caudata.UI.ViewHelper do
   def status_color(:disabled), do: :dark_gray
   def status_color(_), do: :white
 
-  @wrap_chunk_size 256
-
   @doc """
   Builds the wrap chunk cache tag for the current UI state, or `nil` if sequence
   bounds are unavailable.
@@ -454,21 +569,40 @@ defmodule Caudata.UI.ViewHelper do
   end
 
   @doc """
-  Computes the maximum vertical scroll offset for `displayed_logs` within `state`.
+  Builds or fetches a cached `%Caudata.UI.RowLayout{}` for `displayed_logs` within `state`.
   """
-  def get_max_scroll(state, displayed_logs) do
-    inner_width = get_logs_inner_width(state)
-    logs_height = get_logs_pane_height(state)
+  def build_row_layout(state, displayed_logs, wrap_width \\ nil, total_count \\ nil) do
+    w = wrap_width || get_logs_inner_width(state)
+    wrap? = logs_wrap?(state)
 
-    wrapped_lines_count =
-      count_wrapped_lines(displayed_logs, inner_width, nil, wrap_cache_tag(state))
+    cache_key =
+      case wrap_cache_tag(state) do
+        nil -> nil
+        tag -> {:tag, tag}
+      end
 
-    max(0, wrapped_lines_count - logs_height)
+    opts =
+      if total_count != nil do
+        [wrap: wrap?, count: total_count, cache_key: cache_key]
+      else
+        [wrap: wrap?, cache_key: cache_key]
+      end
+
+    RowLayout.build(displayed_logs, w, opts)
   end
 
   @doc """
-  Finds `{raw_index, line_offset}` corresponding to `target_line` in `lines`,
-  skipping cached 256-line chunks when `cache_tag` describes a contiguous seq window.
+  Computes the maximum vertical scroll offset for `displayed_logs` within `state`.
+  """
+  def get_max_scroll(state, displayed_logs) do
+    logs_height = get_logs_pane_height(state)
+    layout = build_row_layout(state, displayed_logs)
+    max(0, RowLayout.total_rows(layout) - logs_height)
+  end
+
+  @doc """
+  Finds `{raw_index, line_offset}` corresponding to `target_line` in `lines`
+  using the prefix-sum `RowLayout` binary search (O(log n)).
   """
   def find_wrapped_line_offset(lines, target_line, width, lines_len \\ nil, cache_tag \\ nil)
   def find_wrapped_line_offset([], _target_line, _width, _lines_len, _cache_tag), do: {0, 0}
@@ -482,13 +616,16 @@ defmodule Caudata.UI.ViewHelper do
     w = max(1, width)
     len = lines_len || if is_list(lines), do: length(lines), else: 0
 
-    case chunked_seq_bounds(cache_tag, len) do
-      {first_seq, last_seq, scope} ->
-        find_offset_chunked(lines, 0, 0, first_seq, last_seq, scope, target_line, w)
+    key =
+      if cache_tag != nil do
+        {:tag, cache_tag, len}
+      else
+        nil
+      end
 
-      :none ->
-        find_offset_linear(lines, 0, 0, target_line, w)
-    end
+    lines
+    |> RowLayout.build(w, wrap: true, count: len, cache_key: key)
+    |> RowLayout.row_to_log_offset(target_line)
   end
 
   @doc """
@@ -501,196 +638,22 @@ defmodule Caudata.UI.ViewHelper do
     w = max(1, width)
     len = lines_len || if is_list(lines), do: length(lines), else: 0
 
-    hd_line =
+    key =
       if cache_tag != nil do
-        cache_tag
+        {:tag, cache_tag, len}
       else
-        case lines do
-          [%{seq: seq} | _] -> seq
-          [%{message: msg} | _] -> msg
-          [first | _] -> first
-          _ -> nil
-        end
+        nil
       end
 
-    cache_key = {:cached_wrapped_lines_count, len, hd_line, w}
-
-    Cache.fetch_latest(:cached_wrapped_lines_count, cache_key, fn ->
-      case chunked_seq_bounds(cache_tag, len) do
-        {first_seq, last_seq, scope} ->
-          sum_wrapped_chunked(lines, first_seq, last_seq, scope, w, 0)
-
-        :none ->
-          Enum.reduce(lines, 0, fn line, acc ->
-            acc + visual_line_count(line, w)
-          end)
-      end
-    end)
-  end
-
-  defp chunked_seq_bounds({first_seq, last_seq, "", :all, scope}, len)
-       when is_integer(first_seq) and is_integer(last_seq) and len >= @wrap_chunk_size do
-    if last_seq - first_seq + 1 == len do
-      {first_seq, last_seq, scope}
-    else
-      :none
-    end
-  end
-
-  defp chunked_seq_bounds(_tag, _len), do: :none
-
-  defp sum_wrapped_chunked([], _cur_seq, _last_seq, _scope, _w, acc), do: acc
-
-  defp sum_wrapped_chunked([line | rest] = list, cur_seq, last_seq, scope, w, acc) do
-    if Integer.mod(cur_seq, @wrap_chunk_size) == 0 and
-         cur_seq + @wrap_chunk_size - 1 <= last_seq do
-      block_id = Integer.floor_div(cur_seq, @wrap_chunk_size)
-      chunk_key = {scope, block_id, w}
-      {chunk_sum, after_chunk} = fetch_or_compute_wrap_chunk(list, chunk_key, w)
-
-      sum_wrapped_chunked(
-        after_chunk,
-        cur_seq + @wrap_chunk_size,
-        last_seq,
-        scope,
-        w,
-        acc + chunk_sum
-      )
-    else
-      sum_wrapped_chunked(
-        rest,
-        cur_seq + 1,
-        last_seq,
-        scope,
-        w,
-        acc + visual_line_count(line, w)
-      )
-    end
-  end
-
-  defp fetch_or_compute_wrap_chunk(list, chunk_key, w) do
-    {curr_gen, old_gen} = Process.get(:wrap_chunk_cache, {%{}, %{}})
-
-    case Map.fetch(curr_gen, chunk_key) do
-      {:ok, chunk_sum} ->
-        {chunk_sum, drop_chunk(list, @wrap_chunk_size)}
-
-      :error ->
-        case Map.fetch(old_gen, chunk_key) do
-          {:ok, chunk_sum} ->
-            Process.put(:wrap_chunk_cache, {Map.put(curr_gen, chunk_key, chunk_sum), old_gen})
-            {chunk_sum, drop_chunk(list, @wrap_chunk_size)}
-
-          :error ->
-            {chunk_sum, after_chunk} = take_and_sum_chunk(list, @wrap_chunk_size, w, 0)
-
-            next_cache =
-              if map_size(curr_gen) >= 512 do
-                {Map.put(%{}, chunk_key, chunk_sum), curr_gen}
-              else
-                {Map.put(curr_gen, chunk_key, chunk_sum), old_gen}
-              end
-
-            Process.put(:wrap_chunk_cache, next_cache)
-            {chunk_sum, after_chunk}
-        end
-    end
-  end
-
-  defp take_and_sum_chunk(rest, 0, _w, acc), do: {acc, rest}
-  defp take_and_sum_chunk([], _n, _w, acc), do: {acc, []}
-
-  defp take_and_sum_chunk([line | rest], n, w, acc) do
-    take_and_sum_chunk(rest, n - 1, w, acc + visual_line_count(line, w))
-  end
-
-  defp drop_chunk(rest, 0), do: rest
-  defp drop_chunk([], _n), do: []
-  defp drop_chunk([_ | rest], n), do: drop_chunk(rest, n - 1)
-
-  defp find_offset_chunked([], idx, _accum, _cur_seq, _last_seq, _scope, _target_line, _w) do
-    {max(0, idx - 1), 0}
-  end
-
-  defp find_offset_chunked(
-         [line | rest] = list,
-         idx,
-         accum,
-         cur_seq,
-         last_seq,
-         scope,
-         target_line,
-         w
-       ) do
-    if Integer.mod(cur_seq, @wrap_chunk_size) == 0 and
-         cur_seq + @wrap_chunk_size - 1 <= last_seq do
-      block_id = Integer.floor_div(cur_seq, @wrap_chunk_size)
-      chunk_key = {scope, block_id, w}
-      {chunk_sum, after_chunk} = fetch_or_compute_wrap_chunk(list, chunk_key, w)
-
-      if accum + chunk_sum > target_line do
-        find_offset_linear(list, idx, accum, target_line, w)
-      else
-        find_offset_chunked(
-          after_chunk,
-          idx + @wrap_chunk_size,
-          accum + chunk_sum,
-          cur_seq + @wrap_chunk_size,
-          last_seq,
-          scope,
-          target_line,
-          w
-        )
-      end
-    else
-      item_lines = visual_line_count(line, w)
-
-      if accum + item_lines > target_line do
-        {idx, max(0, target_line - accum)}
-      else
-        find_offset_chunked(
-          rest,
-          idx + 1,
-          accum + item_lines,
-          cur_seq + 1,
-          last_seq,
-          scope,
-          target_line,
-          w
-        )
-      end
-    end
-  end
-
-  defp find_offset_linear([], idx, _accum, _target_line, _w), do: {max(0, idx - 1), 0}
-
-  defp find_offset_linear([line | rest], idx, accum, target_line, w) do
-    item_lines = visual_line_count(line, w)
-
-    if accum + item_lines > target_line do
-      {idx, max(0, target_line - accum)}
-    else
-      find_offset_linear(rest, idx + 1, accum + item_lines, target_line, w)
-    end
+    lines
+    |> RowLayout.build(w, wrap: true, count: len, cache_key: key)
+    |> RowLayout.total_rows()
   end
 
   @doc """
   Calculates the wrapped lines count for a single string line.
   """
-  def visual_line_count(%{message: line}, width), do: visual_line_count(line, width)
-
-  def visual_line_count(line, width) when is_binary(line) do
-    w = max(1, width)
-
-    if byte_size(line) <= w do
-      1
-    else
-      len = String.length(line)
-      max(1, ceil(len / w))
-    end
-  end
-
-  def visual_line_count(_other, _width), do: 1
+  def visual_line_count(line, width), do: RowLayout.line_row_count(line, width)
 
   @doc """
   Pre-wraps a list of structured spans into multiple lines of spans of a given maximum width.
@@ -934,7 +897,7 @@ defmodule Caudata.UI.ViewHelper do
       if Map.get(model, :logs_full_screen, false) do
         max(0, model.width - 2)
       else
-        max(0, model.width - 40)
+        max(0, model.width - (@sidebar_width + 2))
       end
 
     prefix_width = if Map.get(model, :show_timestamps, false), do: 22, else: 2
@@ -968,7 +931,7 @@ defmodule Caudata.UI.ViewHelper do
   end
 
   @doc """
-  Computes the selection range for selecting/visual mode.
+  Computes the selection range for line-level selecting/visual mode.
   """
   def get_selection_range(%{mode: :selecting, visual_anchor: anchor, visual_cursor: cursor})
       when is_integer(anchor) and is_integer(cursor) do
@@ -976,6 +939,21 @@ defmodule Caudata.UI.ViewHelper do
   end
 
   def get_selection_range(_state), do: nil
+
+  @doc """
+  Computes normalized `{start_pos, end_pos_exclusive}` bounds for `:char` selection mode.
+  """
+  def get_char_selection_bounds(%{
+        mode: :selecting,
+        selection_kind: :char,
+        visual_anchor: anchor,
+        visual_cursor: cursor
+      })
+      when is_tuple(anchor) and is_tuple(cursor) do
+    Caudata.UI.LogsSelection.char_range_bounds(anchor, cursor, true)
+  end
+
+  def get_char_selection_bounds(_state), do: nil
 
   defp filter_logs_by_predicate(logs, pred) do
     Enum.filter(logs, fn

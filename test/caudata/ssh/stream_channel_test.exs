@@ -122,4 +122,84 @@ defmodule Caudata.SSH.StreamChannelTest do
 
     GenServer.stop(pool)
   end
+
+  test "keeps shared primary connection alive when open_channel returns {:open_error, ...}" do
+    profile =
+      Profile.new(%{
+        host_pattern: "open-error-pool-server",
+        host_name: "10.0.0.102",
+        user: "root",
+        port: 22
+      })
+
+    Mock
+    |> expect(:open_channel, fn :primary_conn ->
+      {:error, {:open_error, 2, ~c"no more sessions", ~c""}}
+    end)
+    |> stub(:close, fn _conn -> flunk("primary_conn must not be closed on :open_error") end)
+
+    {:ok, pool} =
+      ConnectionPool.start_link(
+        profile: profile,
+        ssh_client: Mock,
+        primary_conn: :primary_conn
+      )
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:open_error, 2, ~c"no more sessions", ~c""}} =
+             StreamChannel.start_link(
+               pool: pool,
+               cmd: "docker logs -f app",
+               notify_to: self(),
+               ssh_client: Mock
+             )
+
+    status = ConnectionPool.get_status(pool)
+    assert status.connection_count == 1
+    assert [%{conn_ref: :primary_conn, active_channels: 0, is_primary: true}] = status.connections
+
+    GenServer.stop(pool)
+  end
+
+  test "purges pooled connection when open_channel returns a connection-level error" do
+    profile =
+      Profile.new(%{
+        host_pattern: "closed-pool-server",
+        host_name: "10.0.0.103",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:open_channel, fn :dead_conn -> {:error, :closed} end)
+    |> expect(:close, fn :dead_conn ->
+      send(test_pid, :purged_dead_conn)
+      :ok
+    end)
+
+    {:ok, pool} =
+      ConnectionPool.start_link(
+        profile: profile,
+        ssh_client: Mock,
+        primary_conn: :dead_conn
+      )
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, :closed} =
+             StreamChannel.start_link(
+               pool: pool,
+               cmd: "docker logs -f app",
+               notify_to: self(),
+               ssh_client: Mock
+             )
+
+    assert_receive :purged_dead_conn, 500
+    assert ConnectionPool.get_status(pool).connection_count == 0
+
+    GenServer.stop(pool)
+  end
 end

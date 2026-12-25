@@ -54,4 +54,27 @@ defmodule Caudata.UI.Components.ContainerInspectModalTest do
     {s_home, []} = ContainerInspectModal.handle_key(:char, %{char: "g"}, s_down_stop)
     assert s_home.container_inspect_scroll_y == 0
   end
+
+  test "ContainerInspectModal slices visible lines to viewport and renders raw mode" do
+    env = Enum.map(1..40, fn i -> "VAR_#{i}=value_#{i}" end)
+    raw = Jason.encode!([%{"Id" => "abcdef0123456789", "Name" => "/big", "State" => %{"Running" => true}, "Config" => %{"Env" => env}}])
+
+    state = %{
+      modal_visible: true,
+      modal_type: :container_inspect,
+      container_inspect_scroll_y: 5,
+      container_inspect_mode: :raw,
+      container_inspect_data: raw,
+      selected_container_name: "big",
+      width: 100,
+      height: 20
+    }
+
+    # inner_height = div(20 * 80, 100) - 4 = 12; header = 2 lines => 14 total
+    [popup] = ContainerInspectModal.render(state)
+    assert length(popup.content.text) == 14
+    header_text = popup.content.text |> hd() |> Map.get(:spans) |> Enum.map_join(& &1.content)
+    assert header_text =~ "RAW JSON"
+    assert header_text =~ "Line 6/"
+  end
 end

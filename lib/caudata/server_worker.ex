@@ -5,7 +5,8 @@ defmodule Caudata.ServerWorker do
 
   @max_reconnect_delay 10_000
   @initial_reconnect_delay 1000
-  @max_auth_failures 2
+  @initial_auth_reconnect_delay 2000
+  @max_auth_failures 5
   @max_active_streams 5
   @health_check_interval 15_000
   @activity_timeout 15_000
@@ -62,12 +63,15 @@ defmodule Caudata.ServerWorker do
     containers_dirty: false,
     broadcast_timer: nil,
     pool: nil,
+    owns_pool: false,
+    pool_max_channels: nil,
     max_active_streams: nil,
     container_net_samples: %{},
     container_monitors: %{},
     share_primary_conn: true,
     discovery_timer: nil,
     conn_task_ref: nil,
+    conn_task_monitor_ref: nil,
     auth_failures: 0
   ]
 
@@ -149,25 +153,21 @@ defmodule Caudata.ServerWorker do
         Application.get_env(:caudata, :stats_debounce_delay, 300)
 
     share_primary_conn = Keyword.get(opts, :share_primary_conn, true)
-    default_max_ch = if share_primary_conn, do: 6, else: 8
+    # Reserve headroom on the shared primary connection for ServerWorker's
+    # discovery, events, metrics, stats, and transient action/health channels.
+    default_max_ch = if share_primary_conn, do: 4, else: 8
+    pool_max_channels = Keyword.get(opts, :max_channels_per_conn, default_max_ch)
 
-    pool =
+    {pool, owns_pool} =
       cond do
         pid = Keyword.get(opts, :pool) ->
-          if is_pid(pid), do: pid, else: nil
+          if is_pid(pid), do: {pid, false}, else: {nil, false}
 
         Keyword.get(opts, :use_pool, Application.get_env(:caudata, :env) != :test) ->
-          {:ok, pool_pid} =
-            Caudata.SSH.ConnectionPool.start_link(
-              profile: profile,
-              ssh_client: ssh_client,
-              max_channels_per_conn: Keyword.get(opts, :max_channels_per_conn, default_max_ch)
-            )
-
-          pool_pid
+          {start_owned_pool(profile, ssh_client, pool_max_channels), true}
 
         true ->
-          nil
+          {nil, false}
       end
 
     max_streams = Keyword.get(opts, :max_active_streams, @max_active_streams)
@@ -181,6 +181,8 @@ defmodule Caudata.ServerWorker do
       reconnect_timer: nil,
       ssh_client: ssh_client,
       pool: pool,
+      owns_pool: owns_pool,
+      pool_max_channels: pool_max_channels,
       share_primary_conn: share_primary_conn,
       max_active_streams: max_streams,
       containers: [],
@@ -206,7 +208,8 @@ defmodule Caudata.ServerWorker do
       log_debounce_delay: log_delay,
       stats_debounce_delay: stats_delay,
       discovery_timer: nil,
-      conn_task_ref: nil
+      conn_task_ref: nil,
+      conn_task_monitor_ref: nil
     }
 
     # Broadcast initial connecting status
@@ -322,7 +325,16 @@ defmodule Caudata.ServerWorker do
     }
 
     new_state = cancel_log_stream_timer(new_state)
-    new_state = update_container_stats_stream(new_state, new_state.stats_debounce_delay)
+
+    new_state =
+      case maybe_update_container_stats_stream(new_state) do
+        {:ok, next_state} ->
+          next_state
+
+        {:disconnect, next_state, reason} ->
+          {:noreply, disconnected_state} = handle_disconnect(next_state, reason)
+          disconnected_state
+      end
 
     if new_state.log_debounce_delay == 0 do
       new_state = do_start_log_streaming(new_state)
@@ -339,9 +351,9 @@ defmodule Caudata.ServerWorker do
     old_profile = state.profile
     new_state = %{state | profile: updated_profile}
 
-    if is_pid(new_state.pool) and Process.alive?(new_state.pool) do
+    safe_pool_call(new_state.pool, :update_profile, fn ->
       Caudata.SSH.ConnectionPool.update_profile(new_state.pool, updated_profile)
-    end
+    end)
 
     credentials_changed =
       old_profile.host_name != updated_profile.host_name or
@@ -354,6 +366,10 @@ defmodule Caudata.ServerWorker do
 
     custom_logs_changed = old_profile.custom_logs != updated_profile.custom_logs
 
+    services_changed =
+      MapSet.new(Enum.map(Map.get(old_profile, :enabled_services) || [], &to_string/1)) !=
+        MapSet.new(Enum.map(Map.get(updated_profile, :enabled_services) || [], &to_string/1))
+
     cond do
       credentials_changed ->
         if new_state.conn_ref do
@@ -361,9 +377,9 @@ defmodule Caudata.ServerWorker do
         else
           new_state = cancel_reconnect_timer(new_state)
 
-          if is_pid(new_state.pool) and Process.alive?(new_state.pool) do
+          safe_pool_call(new_state.pool, :close_all, fn ->
             Caudata.SSH.ConnectionPool.close_all(new_state.pool)
-          end
+          end)
 
           broadcast_status(new_state.profile.id, :connecting)
           send(self(), :connect)
@@ -377,9 +393,21 @@ defmodule Caudata.ServerWorker do
            }}
         end
 
-      custom_logs_changed and new_state.conn_ref ->
-        GenServer.cast(self(), :refresh_containers)
-        {:noreply, new_state}
+      (custom_logs_changed or services_changed) and new_state.conn_ref ->
+        if custom_logs_changed do
+          GenServer.cast(self(), :refresh_containers)
+        end
+
+        if services_changed do
+          restarted_state = close_container_stats_channel(new_state)
+
+          case start_container_stats_streaming!(restarted_state) do
+            {:ok, started_state} -> {:noreply, started_state}
+            {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+          end
+        else
+          {:noreply, new_state}
+        end
 
       true ->
         {:noreply, new_state}
@@ -443,7 +471,10 @@ defmodule Caudata.ServerWorker do
 
   @impl true
   def handle_info(:connect, state) do
-    state = cancel_reconnect_timer(state)
+    state =
+      state
+      |> cancel_reconnect_timer()
+      |> clear_conn_task()
 
     Logger.info(
       "Connecting to server #{state.profile.id} (#{state.profile.host_name}:#{state.profile.port})"
@@ -457,29 +488,32 @@ defmodule Caudata.ServerWorker do
     port = state.profile.port
     task_ref = make_ref()
 
-    Task.start(fn ->
-      try do
-        case ssh_client.connect(host, port, connect_opts) do
-          {:ok, conn_ref} ->
-            send(parent, {:ssh_connected, task_ref, conn_ref})
+    {:ok, task_pid} =
+      Task.start(fn ->
+        try do
+          case ssh_client.connect(host, port, connect_opts) do
+            {:ok, conn_ref} ->
+              send(parent, {:ssh_connected, task_ref, conn_ref})
 
-          {:error, reason} ->
-            send(parent, {:ssh_connect_failed, task_ref, reason})
+            {:error, reason} ->
+              send(parent, {:ssh_connect_failed, task_ref, reason})
+          end
+        catch
+          kind, reason ->
+            send(parent, {:ssh_connect_failed, task_ref, {kind, reason}})
         end
-      catch
-        kind, reason ->
-          send(parent, {:ssh_connect_failed, task_ref, {kind, reason}})
-      end
-    end)
+      end)
 
-    {:noreply, %{state | conn_task_ref: task_ref}}
+    task_monitor_ref = Process.monitor(task_pid)
+
+    {:noreply, %{state | conn_task_ref: task_ref, conn_task_monitor_ref: task_monitor_ref}}
   end
 
   @impl true
   def handle_info({:ssh_connect_failed, task_ref, reason}, state) do
     if state.conn_task_ref == task_ref and is_nil(state.conn_ref) do
       Logger.info("Failed to establish SSH connection to #{state.profile.id}: #{inspect(reason)}")
-      handle_connect_failure(%{state | conn_task_ref: nil}, reason)
+      handle_connect_failure(clear_conn_task(state), reason)
     else
       Logger.debug("Ignoring stale ssh_connect_failed for #{state.profile.id}")
       {:noreply, state}
@@ -490,7 +524,7 @@ defmodule Caudata.ServerWorker do
   def handle_info({:ssh_connect_failed, reason}, state) do
     if is_nil(state.conn_ref) do
       Logger.info("Failed to establish SSH connection to #{state.profile.id}: #{inspect(reason)}")
-      handle_connect_failure(%{state | conn_task_ref: nil}, reason)
+      handle_connect_failure(clear_conn_task(state), reason)
     else
       {:noreply, state}
     end
@@ -502,6 +536,16 @@ defmodule Caudata.ServerWorker do
       state.conn_monitor_ref && ref == state.conn_monitor_ref ->
         Logger.warning("SSH connection lost for #{state.profile.id}: #{inspect(reason)}")
         handle_disconnect(state, "SSH connection lost: #{inspect(reason)}")
+
+      state.conn_task_monitor_ref && ref == state.conn_task_monitor_ref ->
+        state = %{state | conn_task_ref: nil, conn_task_monitor_ref: nil}
+
+        if is_nil(state.conn_ref) and reason != :normal do
+          Logger.warning("SSH connect task exited for #{state.profile.id}: #{inspect(reason)}")
+          handle_connect_failure(state, {:task_exit, reason})
+        else
+          {:noreply, state}
+        end
 
       Map.has_key?(state.container_monitors, ref) ->
         {container_id, remaining_monitors} = Map.pop(state.container_monitors, ref)
@@ -525,7 +569,7 @@ defmodule Caudata.ServerWorker do
   @impl true
   def handle_info({:ssh_connected, task_ref, conn_ref}, state) do
     if state.conn_task_ref == task_ref and state.status == :connecting and is_nil(state.conn_ref) do
-      handle_ssh_connected(conn_ref, %{state | conn_task_ref: nil})
+      handle_ssh_connected(conn_ref, clear_conn_task(state))
     else
       Logger.debug("Discarding stale ssh_connected for #{state.profile.id}")
       state.ssh_client.close(conn_ref)
@@ -536,7 +580,7 @@ defmodule Caudata.ServerWorker do
   @impl true
   def handle_info({:ssh_connected, conn_ref}, state) do
     if state.status == :connecting and is_nil(state.conn_ref) do
-      handle_ssh_connected(conn_ref, %{state | conn_task_ref: nil})
+      handle_ssh_connected(conn_ref, clear_conn_task(state))
     else
       state.ssh_client.close(conn_ref)
       {:noreply, state}
@@ -672,104 +716,56 @@ defmodule Caudata.ServerWorker do
 
       conn_ref == state.conn_ref && channel_id == state.list_channel_id ->
         state = cancel_discovery_timer(state)
-        containers = parse_discovery_output(state.list_buffer)
-
-        Logger.info(
-          "Discovered #{length(containers)} containers/services for #{state.profile.id}"
-        )
-
-        broadcast_status(state.profile.id, :connected)
+        raw_buffer = state.list_buffer
 
         state = %{
           state
           | list_channel_id: nil,
-            list_buffer: "",
-            status: :connected
+            list_buffer: ""
         }
 
-        custom_containers =
-          Enum.map(state.profile.custom_logs || [], fn path ->
-            path_str = to_string(path)
+        containers = parse_discovery_output(raw_buffer)
 
-            %{
-              id: "file:#{path_str}",
-              name: path_str,
-              image: "file",
-              status: "active",
-              state: "running"
-            }
-          end)
+        case start_monitoring_channels(state) do
+          {:disconnect, state, reason} ->
+            handle_disconnect(state, reason)
 
-        all_containers = containers ++ custom_containers
+          {:ok, state} ->
+            Logger.info(
+              "Discovered #{length(containers)} containers/services for #{state.profile.id}"
+            )
 
-        state = sync_container_workers(state, all_containers)
+            broadcast_status(state.profile.id, :connected)
+            state = %{state | status: :connected}
 
-        state =
-          if state.active_container_id do
-            # Look for active container by ID first, then by name if ID changed (e.g. rebuild across disconnect)
-            active_c =
-              Enum.find(all_containers, fn c ->
-                to_string(c.id) == state.active_container_id or
-                  (state.active_container_name != nil and
-                     to_string(c.name) == state.active_container_name)
+            custom_containers =
+              Enum.map(state.profile.custom_logs || [], fn path ->
+                path_str = to_string(path)
+
+                %{
+                  id: "file:#{path_str}",
+                  name: path_str,
+                  image: "file",
+                  status: "active",
+                  state: "running"
+                }
               end)
 
-            if active_c do
-              old_id = state.active_container_id
-              new_id = to_string(active_c.id)
+            all_containers = containers ++ custom_containers
 
-              state =
-                if old_id != new_id do
-                  Logger.info(
-                    "Container rebuilt across disconnect: #{old_id} -> #{new_id} for #{state.active_container_name}"
-                  )
+            state =
+              state
+              |> sync_container_workers(all_containers)
+              |> resume_active_container_stream(all_containers)
 
-                  Phoenix.PubSub.broadcast(
-                    Caudata.PubSub,
-                    "servers",
-                    {:container_rebuilt, state.profile.id, state.active_container_name, old_id,
-                     new_id}
-                  )
+            case maybe_update_container_stats_stream(state) do
+              {:disconnect, state, reason} ->
+                handle_disconnect(state, reason)
 
-                  if Process.whereis(Caudata.LogStore) do
-                    Caudata.LogStore.clear_logs("#{state.profile.id}/#{new_id}")
-                  end
-
-                  %{state | active_container_id: new_id}
-                else
-                  state
-                end
-
-              is_stopped =
-                active_c.state in ["exited", "stopped", "dead", "paused"] or
-                  String.starts_with?(active_c.status, "Exited")
-
-              if not is_stopped do
-                case Map.fetch(state.container_pids, state.active_container_id) do
-                  {:ok, pid} ->
-                    case Caudata.ContainerWorker.start_streaming(pid, state.conn_ref) do
-                      :ok -> state
-                      {:error, _reason} -> state
-                    end
-
-                  :error ->
-                    %{state | active_container_id: nil}
-                end
-              else
-                state
-              end
-            else
-              %{state | active_container_id: nil}
+              {:ok, state} ->
+                {:noreply, schedule_health_check(state)}
             end
-          else
-            state
-          end
-
-        state = start_docker_events_listener(state)
-        state = start_metrics_streaming(state)
-        state = update_container_stats_stream(state)
-        state = schedule_health_check(state)
-        {:noreply, state}
+        end
 
       conn_ref == state.conn_ref && channel_id == state.container_stats_channel_id ->
         Logger.info("SSH Channel closed for container stats on #{state.profile.id}")
@@ -860,8 +856,11 @@ defmodule Caudata.ServerWorker do
   @impl true
   def handle_info(:start_container_stats, state) do
     state = %{state | container_stats_timer: nil}
-    new_state = start_container_stats_streaming!(state)
-    {:noreply, new_state}
+
+    case start_container_stats_streaming!(state) do
+      {:disconnect, state, reason} -> handle_disconnect(state, reason)
+      {:ok, new_state} -> {:noreply, new_state}
+    end
   end
 
   @impl true
@@ -881,6 +880,36 @@ defmodule Caudata.ServerWorker do
     else
       {:noreply, state}
     end
+  end
+
+  @impl true
+  def handle_info({:EXIT, pid, reason}, %{owns_pool: true, pool: pid} = state) do
+    Logger.warning(
+      "Owned ConnectionPool exited for #{state.profile.id}: #{inspect(reason)}. Restarting pool..."
+    )
+
+    new_pool = start_owned_pool(state.profile, state.ssh_client, state.pool_max_channels)
+
+    Enum.each(state.container_pids, fn {_id, c_pid} ->
+      if Process.alive?(c_pid), do: Caudata.ContainerWorker.update_pool(c_pid, new_pool)
+    end)
+
+    cond do
+      not is_nil(state.conn_ref) and state.share_primary_conn ->
+        safe_pool_call(new_pool, :set_primary_conn, fn ->
+          Caudata.SSH.ConnectionPool.set_primary_conn(new_pool, state.conn_ref)
+        end)
+
+      is_nil(state.conn_ref) ->
+        safe_pool_call(new_pool, :suspend, fn ->
+          Caudata.SSH.ConnectionPool.suspend(new_pool)
+        end)
+
+      true ->
+        :ok
+    end
+
+    {:noreply, %{state | pool: new_pool}}
   end
 
   @impl true
@@ -904,12 +933,14 @@ defmodule Caudata.ServerWorker do
       if Process.alive?(pid), do: Caudata.ContainerWorker.stop_streaming_async(pid)
     end)
 
-    if is_pid(state.pool) and Process.alive?(state.pool) do
+    safe_pool_call(state.pool, :resume, fn ->
       Caudata.SSH.ConnectionPool.resume(state.pool)
+    end)
 
-      if state.share_primary_conn do
+    if state.share_primary_conn do
+      safe_pool_call(state.pool, :set_primary_conn, fn ->
         Caudata.SSH.ConnectionPool.set_primary_conn(state.pool, conn_ref)
-      end
+      end)
     end
 
     # Reset stale server-level monitoring channels so they re-subscribe on the new connection
@@ -987,12 +1018,15 @@ defmodule Caudata.ServerWorker do
   def terminate(_reason, state) do
     _ = Registry.unregister(Caudata.ServerRegistry, state.profile.id)
 
-    state = cancel_reconnect_timer(state)
-    state = cancel_health_check(state)
-    state = cancel_container_stats_timer(state)
-    state = cancel_log_stream_timer(state)
-    state = cancel_containers_broadcast_timer(state)
-    state = cancel_discovery_timer(state)
+    state =
+      state
+      |> cancel_reconnect_timer()
+      |> clear_conn_task()
+      |> cancel_health_check()
+      |> cancel_container_stats_timer()
+      |> cancel_log_stream_timer()
+      |> cancel_containers_broadcast_timer()
+      |> cancel_discovery_timer()
 
     # Demonitor connection if any
     if state.conn_monitor_ref do
@@ -1031,9 +1065,9 @@ defmodule Caudata.ServerWorker do
       _ = state.ssh_client.close(state.conn_ref)
     end
 
-    if is_pid(state.pool) and Process.alive?(state.pool) do
+    safe_pool_call(state.pool, :close_all, fn ->
       Caudata.SSH.ConnectionPool.close_all(state.pool)
-    end
+    end)
 
     broadcast_status(state.profile.id, :disconnected)
     :ok
@@ -1060,8 +1094,12 @@ defmodule Caudata.ServerWorker do
 
           stop_auto_reconnect(%{state | auth_failures: auth_failures})
         else
+          # Use a gentler initial backoff on auth errors so transient SSH agent
+          # readiness gaps after sleep/wake can recover before pausing.
+          auth_delay = max(state.reconnect_delay, @initial_auth_reconnect_delay)
+
           handle_disconnect(
-            %{state | auth_failures: auth_failures},
+            %{state | auth_failures: auth_failures, reconnect_delay: auth_delay},
             "Connection failed: #{inspect(reason)}"
           )
         end
@@ -1092,13 +1130,16 @@ defmodule Caudata.ServerWorker do
   defp classify_connect_failure(_), do: :transient
 
   defp stop_auto_reconnect(state) do
-    state = cancel_reconnect_timer(state)
-    state = cancel_health_check(state)
-    state = cancel_discovery_timer(state)
+    state =
+      state
+      |> cancel_reconnect_timer()
+      |> clear_conn_task()
+      |> cancel_health_check()
+      |> cancel_discovery_timer()
 
-    if is_pid(state.pool) and Process.alive?(state.pool) do
+    safe_pool_call(state.pool, :suspend, fn ->
       Caudata.SSH.ConnectionPool.suspend(state.pool)
-    end
+    end)
 
     broadcast_status(state.profile.id, :disconnected)
 
@@ -1108,7 +1149,6 @@ defmodule Caudata.ServerWorker do
        | status: :disconnected,
          conn_ref: nil,
          conn_monitor_ref: nil,
-         conn_task_ref: nil,
          reconnect_delay: @initial_reconnect_delay
      }}
   end
@@ -1134,21 +1174,24 @@ defmodule Caudata.ServerWorker do
       _ = state.ssh_client.close(state.conn_ref)
     end
 
-    state = cancel_container_stats_timer(state)
-    state = cancel_log_stream_timer(state)
-    state = cancel_containers_broadcast_timer(state)
-    state = cancel_reconnect_timer(state)
-    state = cancel_health_check(state)
-    state = cancel_discovery_timer(state)
+    state =
+      state
+      |> cancel_container_stats_timer()
+      |> cancel_log_stream_timer()
+      |> cancel_containers_broadcast_timer()
+      |> cancel_reconnect_timer()
+      |> clear_conn_task()
+      |> cancel_health_check()
+      |> cancel_discovery_timer()
 
     # Stop all container streams asynchronously without blocking on individual worker calls
     Enum.each(state.container_pids, fn {_id, pid} ->
       if Process.alive?(pid), do: Caudata.ContainerWorker.stop_streaming_async(pid)
     end)
 
-    if is_pid(state.pool) and Process.alive?(state.pool) do
+    safe_pool_call(state.pool, :suspend, fn ->
       Caudata.SSH.ConnectionPool.suspend(state.pool)
-    end
+    end)
 
     broadcast_status(state.profile.id, :connecting)
 
@@ -1167,7 +1210,6 @@ defmodule Caudata.ServerWorker do
        | status: :connecting,
          conn_ref: nil,
          conn_monitor_ref: nil,
-         conn_task_ref: nil,
          discovery_timer: nil,
          list_channel_id: nil,
          events_channel_id: nil,
@@ -1200,6 +1242,72 @@ defmodule Caudata.ServerWorker do
     %{state | events_channel_id: nil, events_buffer: ""}
   end
 
+  defp start_monitoring_channels(state) do
+    with {:ok, state} <- start_docker_events_listener(state),
+         {:ok, state} <- start_metrics_streaming(state) do
+      {:ok, state}
+    end
+  end
+
+  defp resume_active_container_stream(%{active_container_id: nil} = state, _all_containers),
+    do: state
+
+  defp resume_active_container_stream(state, all_containers) do
+    # Look for active container by ID first, then by name if ID changed (e.g. rebuild across disconnect)
+    active_c =
+      Enum.find(all_containers, fn c ->
+        to_string(c.id) == state.active_container_id or
+          (state.active_container_name != nil and
+             to_string(c.name) == state.active_container_name)
+      end)
+
+    if active_c do
+      old_id = state.active_container_id
+      new_id = to_string(active_c.id)
+
+      state =
+        if old_id != new_id do
+          Logger.info(
+            "Container rebuilt across disconnect: #{old_id} -> #{new_id} for #{state.active_container_name}"
+          )
+
+          Phoenix.PubSub.broadcast(
+            Caudata.PubSub,
+            "servers",
+            {:container_rebuilt, state.profile.id, state.active_container_name, old_id, new_id}
+          )
+
+          if Process.whereis(Caudata.LogStore) do
+            Caudata.LogStore.clear_logs("#{state.profile.id}/#{new_id}")
+          end
+
+          %{state | active_container_id: new_id}
+        else
+          state
+        end
+
+      is_stopped =
+        active_c.state in ["exited", "stopped", "dead", "paused"] or
+          String.starts_with?(active_c.status, "Exited")
+
+      if not is_stopped do
+        case Map.fetch(state.container_pids, state.active_container_id) do
+          {:ok, pid} ->
+            # Async cast keeps ServerWorker unblocked and strictly ordered behind :stop_streaming.
+            Caudata.ContainerWorker.start_streaming_async(pid, state.conn_ref)
+            state
+
+          :error ->
+            %{state | active_container_id: nil}
+        end
+      else
+        state
+      end
+    else
+      %{state | active_container_id: nil}
+    end
+  end
+
   defp start_docker_events_listener(state) do
     # Only start the listener if it isn't already running. Each container
     # rebuild triggers a full list refresh, which flows through the closed-list
@@ -1207,7 +1315,7 @@ defmodule Caudata.ServerWorker do
     # refresh would close the long-lived `docker events` channel and could drop
     # events that arrive during the restart window.
     if state.events_channel_id do
-      state
+      {:ok, state}
     else
       start_docker_events_listener!(state)
     end
@@ -1226,7 +1334,7 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, events_channel_id, wrapped_cmd) do
             :ok ->
-              %{state | events_channel_id: events_channel_id, events_buffer: ""}
+              {:ok, %{state | events_channel_id: events_channel_id, events_buffer: ""}}
 
             {:error, reason} ->
               Logger.warning(
@@ -1234,7 +1342,7 @@ defmodule Caudata.ServerWorker do
               )
 
               state.ssh_client.close_channel(state.conn_ref, events_channel_id)
-              state
+              maybe_fatal_disconnect(state, reason, "Failed to exec docker events")
           end
 
         {:error, reason} ->
@@ -1242,10 +1350,10 @@ defmodule Caudata.ServerWorker do
             "Failed to open channel for docker events on #{state.profile.id}: #{inspect(reason)}"
           )
 
-          state
+          maybe_fatal_disconnect(state, reason, "Failed to open docker events channel")
       end
     else
-      state
+      {:ok, state}
     end
   end
 
@@ -1261,7 +1369,7 @@ defmodule Caudata.ServerWorker do
     # Only start the metrics stream if it isn't already running, to avoid
     # restarting the (expensive) remote metrics loop on every list refresh.
     if state.metrics_channel_id do
-      state
+      {:ok, state}
     else
       start_metrics_streaming!(state)
     end
@@ -1410,7 +1518,7 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, metrics_channel_id, wrapped_metrics_cmd) do
             :ok ->
-              %{state | metrics_channel_id: metrics_channel_id, metrics_buffer: ""}
+              {:ok, %{state | metrics_channel_id: metrics_channel_id, metrics_buffer: ""}}
 
             {:error, reason} ->
               Logger.warning(
@@ -1418,7 +1526,7 @@ defmodule Caudata.ServerWorker do
               )
 
               state.ssh_client.close_channel(state.conn_ref, metrics_channel_id)
-              state
+              maybe_fatal_disconnect(state, reason, "Failed to exec metrics command")
           end
 
         {:error, reason} ->
@@ -1426,10 +1534,10 @@ defmodule Caudata.ServerWorker do
             "Failed to open channel for metrics on #{state.profile.id}: #{inspect(reason)}"
           )
 
-          state
+          maybe_fatal_disconnect(state, reason, "Failed to open metrics channel")
       end
     else
-      state
+      {:ok, state}
     end
   end
 
@@ -2005,6 +2113,47 @@ defmodule Caudata.ServerWorker do
     %{state | discovery_timer: nil}
   end
 
+  defp start_owned_pool(profile, ssh_client, max_channels_per_conn) do
+    {:ok, pool_pid} =
+      Caudata.SSH.ConnectionPool.start_link(
+        profile: profile,
+        ssh_client: ssh_client,
+        max_channels_per_conn: max_channels_per_conn
+      )
+
+    pool_pid
+  end
+
+  defp safe_pool_call(pool, op, fun) do
+    if is_pid(pool) and Process.alive?(pool) do
+      try do
+        fun.()
+      catch
+        :exit, reason ->
+          Logger.warning("ConnectionPool.#{op} failed: #{inspect(reason)}")
+          :error
+      end
+    else
+      :ok
+    end
+  end
+
+  defp clear_conn_task(state) do
+    if state.conn_task_monitor_ref do
+      Process.demonitor(state.conn_task_monitor_ref, [:flush])
+    end
+
+    %{state | conn_task_ref: nil, conn_task_monitor_ref: nil}
+  end
+
+  defp maybe_fatal_disconnect(state, reason, context) do
+    if Caudata.SSHClient.connection_fatal_error?(reason) do
+      {:disconnect, state, "#{context}: #{inspect(reason)}"}
+    else
+      {:ok, state}
+    end
+  end
+
   defp cancel_reconnect_timer(state) do
     if state.reconnect_timer do
       Process.cancel_timer(state.reconnect_timer)
@@ -2308,17 +2457,8 @@ defmodule Caudata.ServerWorker do
             end
           end
 
-          try do
-            Caudata.ContainerWorker.start_streaming(pid, state.conn_ref)
-            state
-          catch
-            :exit, reason ->
-              Logger.warning(
-                "Timed out starting log stream for container #{state.active_container_id}: #{inspect(reason)}"
-              )
-
-              state
-          end
+          Caudata.ContainerWorker.start_streaming_async(pid, state.conn_ref)
+          state
 
         :error ->
           state
@@ -2353,18 +2493,14 @@ defmodule Caudata.ServerWorker do
     %{state | container_stats_timer: nil}
   end
 
-  defp update_container_stats_stream(state) do
-    update_container_stats_stream(state, state.stats_debounce_delay)
-  end
-
-  defp update_container_stats_stream(state, delay) do
+  defp maybe_update_container_stats_stream(state) do
     state = cancel_container_stats_timer(state)
 
-    if delay == 0 do
+    if state.stats_debounce_delay == 0 do
       start_container_stats_streaming!(state)
     else
-      timer = Process.send_after(self(), :start_container_stats, delay)
-      %{state | container_stats_timer: timer}
+      timer = Process.send_after(self(), :start_container_stats, state.stats_debounce_delay)
+      {:ok, %{state | container_stats_timer: timer}}
     end
   end
 
@@ -2399,17 +2535,23 @@ defmodule Caudata.ServerWorker do
       if state.container_stats_mode == :batch && state.container_stats_channel_id do
         # Batch collector already covers every running container; no need to
         # restart it on selection/list changes.
-        state
+        {:ok, state}
       else
         state = close_container_stats_channel(state)
 
         case open_batch_stats_channel(state) do
-          {:ok, state} -> state
-          :error -> start_legacy_container_stats_streaming!(state)
+          {:ok, state} ->
+            {:ok, state}
+
+          {:disconnect, state, reason} ->
+            {:disconnect, state, reason}
+
+          :error ->
+            start_legacy_container_stats_streaming!(state)
         end
       end
     else
-      state
+      {:ok, state}
     end
   end
 
@@ -2419,8 +2561,13 @@ defmodule Caudata.ServerWorker do
   defp open_batch_stats_channel(state) do
     case state.ssh_client.open_channel(state.conn_ref) do
       {:ok, stats_channel_id} ->
+        enabled_services = Map.get(state.profile, :enabled_services) || []
+
         wrapped_cmd =
-          Caudata.Shell.wrap_sudo(Caudata.ContainerStats.batch_script(), state.profile.password)
+          Caudata.Shell.wrap_sudo(
+            Caudata.ContainerStats.batch_script(enabled_services),
+            state.profile.password
+          )
 
         case state.ssh_client.exec(state.conn_ref, stats_channel_id, wrapped_cmd) do
           :ok ->
@@ -2437,12 +2584,22 @@ defmodule Caudata.ServerWorker do
           {:error, reason} ->
             Logger.warning("Failed to exec batch stats command: #{inspect(reason)}")
             state.ssh_client.close_channel(state.conn_ref, stats_channel_id)
-            :error
+
+            if Caudata.SSHClient.connection_fatal_error?(reason) do
+              {:disconnect, state, "Failed to exec batch stats: #{inspect(reason)}"}
+            else
+              :error
+            end
         end
 
       {:error, reason} ->
         Logger.warning("Failed to open channel for batch container stats: #{inspect(reason)}")
-        :error
+
+        if Caudata.SSHClient.connection_fatal_error?(reason) do
+          {:disconnect, state, "Failed to open batch stats channel: #{inspect(reason)}"}
+        else
+          :error
+        end
     end
   end
 
@@ -2462,25 +2619,26 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, stats_channel_id, wrapped_cmd) do
             :ok ->
-              %{
-                state
-                | container_stats_channel_id: stats_channel_id,
-                  container_stats_buffer: "",
-                  container_stats_mode: :legacy
-              }
+              {:ok,
+               %{
+                 state
+                 | container_stats_channel_id: stats_channel_id,
+                   container_stats_buffer: "",
+                   container_stats_mode: :legacy
+               }}
 
             {:error, reason} ->
               Logger.warning("Failed to exec container stats command: #{inspect(reason)}")
               state.ssh_client.close_channel(state.conn_ref, stats_channel_id)
-              state
+              maybe_fatal_disconnect(state, reason, "Failed to exec container stats")
           end
 
         {:error, reason} ->
           Logger.warning("Failed to open channel for container stats: #{inspect(reason)}")
-          state
+          maybe_fatal_disconnect(state, reason, "Failed to open container stats channel")
       end
     else
-      state
+      {:ok, state}
     end
   end
 end

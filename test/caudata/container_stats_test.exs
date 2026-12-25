@@ -146,5 +146,123 @@ defmodule Caudata.ContainerStatsTest do
       {for_pos, _} = :binary.match(script, "for cid in")
       assert hdr_pos < for_pos
     end
+
+    test "includes sanitized systemd and launchd enabled services and parses CTM lines" do
+      script =
+        ContainerStats.batch_script([
+          "systemd:nginx.service",
+          "postgres.service",
+          "launchd:com.example.worker",
+          "homebrew.mxcl.redis",
+          "bad;rm -rf /",
+          "systemd:bad$(id).service"
+        ])
+
+      assert script =~ "systemd_units='nginx.service postgres.service'"
+      assert script =~ "launchd_labels='com.example.worker homebrew.mxcl.redis'"
+      refute script =~ "rm -rf"
+      refute script =~ "$(id)"
+      assert script =~ "systemctl show --property=Id,ActiveState,ControlGroup,MemoryCurrent,MemoryMax,CPUUsageNSec"
+      assert script =~ "CTM: systemd:$suid"
+      assert script =~ "launchctl list"
+      assert script =~ "ps -o pid=,rss=,cputime="
+      assert script =~ "CTM: launchd:$llabel"
+
+      assert ContainerStats.parse_ctm_line("CTM: systemd:nginx.service 0 1000 52428800 1048576 250000 0 0 0") == %{
+               id: "systemd:nginx.service",
+               ts_ms: 1000,
+               mem_bytes: 52_428_800,
+               file_bytes: 1_048_576,
+               cpu_usec: 250_000,
+               mem_max_bytes: 0,
+               rx_bytes: 0,
+               tx_bytes: 0
+             }
+
+      assert ContainerStats.parse_ctm_line("CTM: launchd:com.example.worker 555 2000 31457280 0 1200000 0 0 0") == %{
+               id: "launchd:com.example.worker",
+               ts_ms: 2000,
+               mem_bytes: 31_457_280,
+               file_bytes: 0,
+               cpu_usec: 1_200_000,
+               mem_max_bytes: 0,
+               rx_bytes: 0,
+               tx_bytes: 0
+             }
+    end
+
+    test "batch_script/1 has valid POSIX sh syntax and emits CTM lines for systemd and launchd" do
+      bin_dir = Path.join(System.tmp_dir!(), "caudata_ctm_test_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(bin_dir)
+      on_exit(fn -> File.rm_rf!(bin_dir) end)
+
+      write_exec = fn name, body ->
+        path = Path.join(bin_dir, name)
+        File.write!(path, "#!/bin/sh\n" <> body <> "\n")
+        File.chmod!(path, 0o755)
+      end
+
+      write_exec.("systemctl", """
+      cat <<'EOF'
+      Id=nginx.service
+      ActiveState=active
+      ControlGroup=
+      MemoryCurrent=52428800
+      MemoryMax=104857600
+      CPUUsageNSec=250000000
+
+      Id=stopped.service
+      ActiveState=inactive
+      ControlGroup=
+      MemoryCurrent=[not set]
+      MemoryMax=infinity
+      CPUUsageNSec=0
+      EOF
+      """)
+
+      write_exec.("launchctl", """
+      printf 'PID\\tStatus\\tLabel\\n'
+      printf '555\\t0\\tcom.example.worker\\n'
+      printf '-\\t0\\tcom.example.idle\\n'
+      """)
+
+      write_exec.("ps", """
+      printf '  555 30720   1:02.50\\n'
+      """)
+
+      script =
+        ContainerStats.batch_script([
+          "systemd:nginx.service",
+          "systemd:stopped.service",
+          "launchd:com.example.worker",
+          "launchd:com.example.idle"
+        ])
+
+      one_shot = String.replace(script, "\n  sleep 2\n", "\n  break\n")
+      assert {_, 0} = System.cmd("sh", ["-n", "-c", script])
+
+      {output, 0} =
+        System.cmd("sh", ["-c", one_shot],
+          env: [{"PATH", bin_dir <> ":" <> (System.get_env("PATH") || "/usr/bin:/bin")}]
+        )
+
+      lines = String.split(output, "\n", trim: true)
+      assert Enum.any?(lines, &match?({_, _}, ContainerStats.parse_hdr_line(&1)))
+
+      parsed =
+        lines
+        |> Enum.map(&ContainerStats.parse_ctm_line/1)
+        |> Enum.reject(&is_nil/1)
+        |> Map.new(&{&1.id, &1})
+
+      assert %{mem_bytes: 52_428_800, file_bytes: 0, cpu_usec: 250_000, mem_max_bytes: 104_857_600} =
+               parsed["systemd:nginx.service"]
+
+      assert %{mem_bytes: 31_457_280, file_bytes: 0, cpu_usec: 62_500_000, mem_max_bytes: 0} =
+               parsed["launchd:com.example.worker"]
+
+      refute Map.has_key?(parsed, "systemd:stopped.service")
+      refute Map.has_key?(parsed, "launchd:com.example.idle")
+    end
   end
 end

@@ -12,4 +12,12 @@ defmodule Caudata.Native do
 
   def parse_docker_log(line), do: ExLogFormatter.parse_docker_log(line)
   def wrap_spans(spans, width), do: ExLogFormatter.wrap_spans(spans, width)
+
+  def wrap_spans(spans, width, word_wrap),
+    do: ExLogFormatter.wrap_spans(spans, width, word_wrap)
+
+  def wrap_line_count(text, width, word_wrap \\ true),
+    do: ExLogFormatter.wrap_line_count(text, width, word_wrap)
+
+  def display_width(text), do: ExLogFormatter.display_width(text)
 end

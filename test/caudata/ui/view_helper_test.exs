@@ -201,7 +201,8 @@ defmodule Caudata.UI.ViewHelperTest do
       ]
 
       assert ViewHelper.count_wrapped_lines(lines, 50) == 3
-      assert ViewHelper.count_wrapped_lines(lines, 10) == 1 + 3 + 1
+      # Word-boundary wrap: "first line"(1), "second "|"line that "|"is quite "|"long"(4), "third"(1)
+      assert ViewHelper.count_wrapped_lines(lines, 10) == 1 + 4 + 1
       assert ViewHelper.count_wrapped_lines([], 10) == 0
     end
 
@@ -274,6 +275,55 @@ defmodule Caudata.UI.ViewHelperTest do
       end
 
       assert ViewHelper.find_wrapped_line_offset([], 10, width) == {0, 0}
+    end
+  end
+
+  describe "active_search_matcher and narrowing literal search" do
+    test "active_search_matcher distinguishes literal, regex (including dot), negated, invalid, and empty" do
+      assert ViewHelper.active_search_matcher(%{filter_regex: ""}) == nil
+      assert ViewHelper.active_search_matcher(%{filter_regex: "!error"}) == nil
+      assert ViewHelper.active_search_matcher(%{filter_regex: "[bad", filter_error: true}) == nil
+      assert ViewHelper.active_search_matcher(%{filter_regex: "timeout"}) == "timeout"
+      assert %Regex{} = ViewHelper.active_search_matcher(%{filter_regex: "err.*"})
+      assert %Regex{} = ViewHelper.active_search_matcher(%{filter_regex: "a.b"})
+    end
+
+    test "narrowing literal search preserves exact matches and invalidates on backspace or new stream" do
+      Process.delete(:narrow_search_cache)
+
+      logs = [
+        %{timestamp: nil, stream: :stdout, message: "err"},
+        %{timestamp: nil, stream: :stdout, message: "erro"},
+        %{timestamp: nil, stream: :stdout, message: "error boom"},
+        %{timestamp: nil, stream: :stdout, message: "info ok"}
+      ]
+
+      base = %{
+        selected_profile_id: "srv1",
+        selected_container_id: "c1",
+        logs_stream_gen: 1,
+        logs_first_seq: 0,
+        logs_last_seq: 3,
+        log_level_filter: :all,
+        filter_regex: "",
+        filter_error: false,
+        logs: logs
+      }
+
+      assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "err"})) == 3
+      assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "erro"})) == 2
+      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "error"}), & &1.message) == ["error boom"]
+      # Backtracking to shorter query re-evaluates against full set
+      assert length(ViewHelper.get_displayed_logs(%{base | filter_regex: "err"})) == 3
+      # Dot is still treated as regex metacharacter
+      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "o.b"}), & &1.message) == [
+               "No logs captured yet."
+             ]
+      assert Enum.map(ViewHelper.get_displayed_logs(%{base | filter_regex: "r.b"}), & &1.message) == ["error boom"]
+      # Changing logs_stream_gen invalidates narrow cache
+      alt_logs = [%{timestamp: nil, stream: :stdout, message: "error alt"}]
+      alt = %{base | logs_stream_gen: 2, logs: alt_logs, filter_regex: "error"}
+      assert Enum.map(ViewHelper.get_displayed_logs(alt), & &1.message) == ["error alt"]
     end
   end
 end

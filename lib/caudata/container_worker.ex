@@ -49,6 +49,10 @@ defmodule Caudata.ContainerWorker do
     GenServer.call(pid, {:start_streaming, conn_ref})
   end
 
+  def start_streaming_async(pid, conn_ref) do
+    GenServer.cast(pid, {:start_streaming, conn_ref})
+  end
+
   def stop_streaming(pid) do
     GenServer.call(pid, :stop_streaming)
   end
@@ -71,6 +75,10 @@ defmodule Caudata.ContainerWorker do
 
   def update_container_info(pid, container) do
     GenServer.cast(pid, {:update_container_info, container})
+  end
+
+  def update_pool(pid, pool) do
+    GenServer.cast(pid, {:update_pool, pool})
   end
 
   # Callbacks
@@ -148,54 +156,8 @@ defmodule Caudata.ContainerWorker do
 
   @impl true
   def handle_call({:start_streaming, conn_ref}, _from, state) do
-    state = cancel_reconnect_timer(state)
-    state = %{state | should_stream: true}
-
-    is_stopped =
-      state.state in ["exited", "stopped", "dead", "paused"] or
-        String.starts_with?(state.status, "Exited")
-
-    has_logs =
-      if Process.whereis(Caudata.LogStore) do
-        stats = Caudata.LogStore.get_stats(Caudata.LogStore, state.source_id)
-        stats.size > 0
-      else
-        false
-      end
-
-    if is_stopped and has_logs do
-      {:reply, :ok, state}
-    else
-      already_streaming? =
-        state.channel_id != nil and
-          ((is_pid(state.pool) and Process.alive?(state.pool)) or state.conn_ref == conn_ref)
-
-      if already_streaming? do
-        {:reply, :ok, %{state | channel_opened_at: System.monotonic_time()}}
-      else
-        state = close_log_channel(state)
-        state = %{state | should_stream: true}
-
-        if is_nil(conn_ref) and not (is_pid(state.pool) and Process.alive?(state.pool)) do
-          {:reply, {:error, :not_connected}, state}
-        else
-          case start_log_streaming(state, conn_ref) do
-            {:ok, new_state} ->
-              {:reply, :ok, %{new_state | reconnect_delay: 1000}}
-
-            {:error, :pool_suspended} ->
-              {:reply, {:error, :pool_suspended},
-               %{state | should_stream: false, reconnect_delay: 1000}}
-
-            {:error, reason} ->
-              timer = Process.send_after(self(), :reconnect_stream, 1000)
-
-              {:reply, {:error, reason},
-               %{state | reconnect_timer: timer, conn_ref: conn_ref, reconnect_delay: 2000}}
-          end
-        end
-      end
-    end
+    {result, new_state} = do_start_streaming(state, conn_ref)
+    {:reply, result, new_state}
   end
 
   @impl true
@@ -207,11 +169,22 @@ defmodule Caudata.ContainerWorker do
   end
 
   @impl true
+  def handle_cast({:start_streaming, conn_ref}, state) do
+    {_result, new_state} = do_start_streaming(state, conn_ref)
+    {:noreply, new_state}
+  end
+
+  @impl true
   def handle_cast(:stop_streaming, state) do
     state = cancel_reconnect_timer(state)
     state = %{state | should_stream: false}
     new_state = close_log_channel(state)
     {:noreply, new_state}
+  end
+
+  @impl true
+  def handle_cast({:update_pool, pool}, state) do
+    {:noreply, %{state | pool: pool}}
   end
 
   @impl true
@@ -443,6 +416,56 @@ defmodule Caudata.ContainerWorker do
   end
 
   # Helpers
+
+  defp do_start_streaming(state, conn_ref) do
+    state = cancel_reconnect_timer(state)
+    state = %{state | should_stream: true}
+
+    is_stopped =
+      state.state in ["exited", "stopped", "dead", "paused"] or
+        String.starts_with?(state.status, "Exited")
+
+    has_logs =
+      if Process.whereis(Caudata.LogStore) do
+        stats = Caudata.LogStore.get_stats(Caudata.LogStore, state.source_id)
+        stats.size > 0
+      else
+        false
+      end
+
+    if is_stopped and has_logs do
+      {:ok, state}
+    else
+      already_streaming? =
+        state.channel_id != nil and
+          ((is_pid(state.pool) and Process.alive?(state.pool)) or state.conn_ref == conn_ref)
+
+      if already_streaming? do
+        {:ok, %{state | channel_opened_at: System.monotonic_time()}}
+      else
+        state = close_log_channel(state)
+        state = %{state | should_stream: true}
+
+        if is_nil(conn_ref) and not (is_pid(state.pool) and Process.alive?(state.pool)) do
+          {{:error, :not_connected}, state}
+        else
+          case start_log_streaming(state, conn_ref) do
+            {:ok, new_state} ->
+              {:ok, %{new_state | reconnect_delay: 1000}}
+
+            {:error, :pool_suspended} ->
+              {{:error, :pool_suspended}, %{state | should_stream: false, reconnect_delay: 1000}}
+
+            {:error, reason} ->
+              timer = Process.send_after(self(), :reconnect_stream, 1000)
+
+              {{:error, reason},
+               %{state | reconnect_timer: timer, conn_ref: conn_ref, reconnect_delay: 2000}}
+          end
+        end
+      end
+    end
+  end
 
   defp handle_disconnect(state, reason) do
     # Force flush any pending logs before disconnecting

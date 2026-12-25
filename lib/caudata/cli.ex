@@ -312,7 +312,6 @@ defmodule Caudata.CLI do
         arch = String.trim(arch)
 
         case {os, arch} do
-          {:darwin, "x86_64"} -> {:ok, "macos_x86_64"}
           {:darwin, "arm64"} -> {:ok, "macos_aarch64"}
           {:darwin, "aarch64"} -> {:ok, "macos_aarch64"}
           {:linux, "x86_64"} -> {:ok, "linux_x86_64"}

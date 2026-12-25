@@ -37,7 +37,7 @@ defmodule Caudata.MixProject do
         if String.contains?(arch, "aarch64") or String.contains?(arch, "arm64") do
           :macos_aarch64
         else
-          :macos_x86_64
+          nil
         end
 
       {:unix, :linux} ->

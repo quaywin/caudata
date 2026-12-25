@@ -72,7 +72,7 @@ BURRITO_TARGET=macos_aarch64 mix release --overwrite
 ```
 
 > [!NOTE]
-> Available target profiles include: `macos_x86_64`, `macos_aarch64`, `linux_x86_64`.
+> Available target profiles include: `macos_aarch64`, `linux_x86_64`.
 
 ---
 

@@ -56,9 +56,8 @@ jobs:
             _build/test
             ~/.cargo/registry
             ~/.cargo/git
-          key: ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
+          key: ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-
             ci-test-build-${{ runner.os }}-1.19.5-28.5-
 
       - name: Install Hex & Rebar dependencies

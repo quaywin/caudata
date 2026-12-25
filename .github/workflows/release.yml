@@ -72,9 +72,8 @@ jobs:
             _build/test
             ~/.cargo/registry
             ~/.cargo/git
-          key: ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
+          key: ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ci-test-build-${{ runner.os }}-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-
             ci-test-build-${{ runner.os }}-1.19.5-28.5-
 
       - name: Install Hex & Rebar dependencies
@@ -149,35 +148,17 @@ jobs:
             _build/prod
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ matrix.target }}-prod-build-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
+          key: ${{ matrix.target }}-prod-build-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ matrix.target }}-prod-build-1.19.5-28.5-${{ hashFiles('**/mix.lock') }}-
             ${{ matrix.target }}-prod-build-1.19.5-28.5-
-
-      - name: Cache Burrito downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/burrito
-          key: ${{ matrix.target }}-burrito-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ matrix.target }}-burrito-
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          if ! command -v xz >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1 || ! command -v musl-gcc >/dev/null 2>&1; then
+          if ! command -v xz >/dev/null 2>&1 || ! command -v musl-gcc >/dev/null 2>&1; then
             sudo apt-get update -y
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils p7zip-full musl-tools
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils musl-tools
           fi
-
-      - name: Install system dependencies (macOS)
-        if: startsWith(matrix.os, 'macos-')
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: |
-          command -v 7z >/dev/null 2>&1 || brew install p7zip
 
       - name: Install Hex & Rebar dependencies
         env:

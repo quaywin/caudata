@@ -51,10 +51,14 @@ esac
 BURRITO_TARGET="${TARGET_OS}_${TARGET_ARCH}"
 RELEASE_FILE_NAME="${BINARY_NAME}_${BURRITO_TARGET}"
 
-# If target is linux_aarch64, make sure we have a fallback or warn
-if [ "$BURRITO_TARGET" = "linux_aarch64" ]; then
-  error "Linux ARM64/aarch64 is not currently defined in Burrito releases. Please build from source."
-fi
+# Only macos_aarch64 (Apple Silicon) and linux_x86_64 have prebuilt release binaries
+case "$BURRITO_TARGET" in
+  macos_aarch64|linux_x86_64)
+    ;;
+  *)
+    error "Prebuilt releases are only available for macos_aarch64 (Apple Silicon) and linux_x86_64. Please build from source for $BURRITO_TARGET."
+    ;;
+esac
 
 # Determine version
 if [ -z "$VERSION" ]; then

@@ -644,23 +644,50 @@ defmodule Caudata.SSH.ConnectionPool do
       if info.monitor_ref, do: Process.demonitor(info.monitor_ref, [:flush])
     end)
 
-    Enum.each(state.active_leases, fn {_key, lease} ->
-      if lease.channel_id do
+    leases_with_channels =
+      state.active_leases
+      |> Map.values()
+      |> Enum.reject(&is_nil(&1.channel_id))
+
+    if state.ssh_client == Caudata.SSHClient.Native do
+      if leases_with_channels != [] do
+        tasks =
+          Enum.map(leases_with_channels, fn lease ->
+            Task.async(fn ->
+              Caudata.SSHClient.Native.close_channel_sync(lease.conn_ref, lease.channel_id, 250)
+            end)
+          end)
+
+        _ = Task.yield_many(tasks, 350)
+        Enum.each(tasks, &Task.shutdown(&1, :brutal_kill))
+      end
+
+      conn_tasks =
+        Enum.map(state.connections, fn {conn_ref, _info} ->
+          Task.async(fn ->
+            Caudata.SSHClient.Native.close_sync(conn_ref, 250)
+          end)
+        end)
+
+      _ = Task.yield_many(conn_tasks, 350)
+      Enum.each(conn_tasks, &Task.shutdown(&1, :brutal_kill))
+    else
+      Enum.each(leases_with_channels, fn lease ->
         try do
           state.ssh_client.close_channel(lease.conn_ref, lease.channel_id)
         catch
           _, _ -> :ok
         end
-      end
-    end)
+      end)
 
-    Enum.each(state.connections, fn {conn_ref, _info} ->
-      try do
-        state.ssh_client.close(conn_ref)
-      catch
-        _, _ -> :ok
-      end
-    end)
+      Enum.each(state.connections, fn {conn_ref, _info} ->
+        try do
+          state.ssh_client.close(conn_ref)
+        catch
+          _, _ -> :ok
+        end
+      end)
+    end
 
     %{
       state
@@ -761,14 +788,6 @@ defmodule Caudata.SSH.ConnectionPool do
           {nil, state}
 
         {lease, remaining_leases} ->
-          if lease.channel_id do
-            try do
-              state.ssh_client.close_channel(conn_ref, lease.channel_id)
-            catch
-              _, _ -> :ok
-            end
-          end
-
           state = %{state | active_leases: remaining_leases}
 
           if cleanup_monitor and lease.monitor_ref do
@@ -784,6 +803,7 @@ defmodule Caudata.SSH.ConnectionPool do
     # Decrement connection channel count
     case Map.get(state.connections, conn_ref) do
       nil ->
+        close_native_or_mock_channel(state.ssh_client, conn_ref, channel_id)
         state
 
       conn_info ->
@@ -794,17 +814,31 @@ defmodule Caudata.SSH.ConnectionPool do
             do: MapSet.delete(conn_info.channels, channel_id),
             else: conn_info.channels
 
-        # Check if a non-primary connection has 0 channels and we have more than 1 connection
-        if new_count == 0 and not Map.get(conn_info, :is_primary, false) and
-             map_size(state.connections) > 1 do
+        closing_idle_secondary? =
+          new_count == 0 and not Map.get(conn_info, :is_primary, false) and
+            map_size(state.connections) > 1
+
+        if closing_idle_secondary? do
           # Clean up idle secondary SSH connection
           Logger.info("Closing idle secondary SSH connection #{inspect(conn_ref)} in pool")
           if conn_info.monitor_ref, do: Process.demonitor(conn_info.monitor_ref, [:flush])
 
-          try do
-            state.ssh_client.close(conn_ref)
-          catch
-            _, _ -> :ok
+          if state.ssh_client == Caudata.SSHClient.Native do
+            Task.start(fn ->
+              if channel_id do
+                Caudata.SSHClient.Native.close_channel_sync(conn_ref, channel_id, 250)
+              end
+
+              Caudata.SSHClient.Native.close_sync(conn_ref, 250)
+            end)
+          else
+            close_native_or_mock_channel(state.ssh_client, conn_ref, channel_id)
+
+            try do
+              state.ssh_client.close(conn_ref)
+            catch
+              _, _ -> :ok
+            end
           end
 
           %{
@@ -813,9 +847,20 @@ defmodule Caudata.SSH.ConnectionPool do
               conn_order: List.delete(state.conn_order, conn_ref)
           }
         else
+          close_native_or_mock_channel(state.ssh_client, conn_ref, channel_id)
           updated_info = %{conn_info | active_channels: new_count, channels: new_channels}
           %{state | connections: Map.put(state.connections, conn_ref, updated_info)}
         end
+    end
+  end
+
+  defp close_native_or_mock_channel(_ssh_client, _conn_ref, nil), do: :ok
+
+  defp close_native_or_mock_channel(ssh_client, conn_ref, channel_id) do
+    try do
+      ssh_client.close_channel(conn_ref, channel_id)
+    catch
+      _, _ -> :ok
     end
   end
 

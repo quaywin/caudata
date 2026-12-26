@@ -51,6 +51,18 @@ defmodule Caudata.ContainerStats do
     command -v systemctl >/dev/null 2>&1 && [ -n "$systemd_units" ] && has_systemd=1
     command -v launchctl >/dev/null 2>&1 && [ -n "$launchd_labels" ] && has_launchd=1
     [ "$has_docker" = "0" ] && [ "$has_systemd" = "0" ] && [ "$has_launchd" = "0" ] && exit 0
+    for _old in /tmp/.caudata-ctm-*; do
+      [ -e "$_old" ] || continue
+      _opid="${_old#/tmp/.caudata-ctm-}"
+      _opid="${_opid%.tmp}"
+      case "$_opid" in ""|*[!0-9]*) continue ;; esac
+      [ "$_opid" = "$$" ] && continue
+      if [ -d "/proc" ]; then
+        [ -d "/proc/$_opid" ] || rm -f "$_old" 2>/dev/null
+      else
+        kill -0 "$_opid" 2>/dev/null || rm -f "$_old" 2>/dev/null
+      fi
+    done
     cache="/tmp/.caudata-ctm-$$"
     cache_tmp="$cache.tmp"
     : > "$cache"

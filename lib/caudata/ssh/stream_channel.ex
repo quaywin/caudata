@@ -9,11 +9,14 @@ defmodule Caudata.SSH.StreamChannel do
   use GenServer
   require Logger
 
+  @heartbeat_interval_ms 15_000
+
   defstruct [
     :conn_ref,
     :channel_id,
     :lease_ref,
     :conn_monitor_ref,
+    :heartbeat_timer,
     :cmd,
     :notify_to,
     :ssh_client,
@@ -131,7 +134,7 @@ defmodule Caudata.SSH.StreamChannel do
         if cmd do
           case ssh_client.exec(conn_ref, channel_id, cmd) do
             :ok ->
-              {:ok, state}
+              {:ok, schedule_heartbeat(state)}
 
             {:error, reason} ->
               cleanup_channel(state)
@@ -212,6 +215,12 @@ defmodule Caudata.SSH.StreamChannel do
     end
   end
 
+  @impl true
+  def handle_info(:send_heartbeat, state) do
+    Caudata.SSHClient.send_heartbeat(state.ssh_client, state.conn_ref, state.channel_id)
+    {:noreply, schedule_heartbeat(%{state | heartbeat_timer: nil})}
+  end
+
   # Handle SSH connection termination
   @impl true
   def handle_info({:DOWN, mref, :process, _pid, _reason}, %{conn_monitor_ref: mref} = state) do
@@ -227,12 +236,33 @@ defmodule Caudata.SSH.StreamChannel do
 
   # Private Helpers
 
-  defp cleanup_channel(%{conn_monitor_ref: mref} = state) when not is_nil(mref) do
-    Process.demonitor(mref, [:flush])
-    do_cleanup_channel(%{state | conn_monitor_ref: nil})
+  defp schedule_heartbeat(%{ssh_client: client, conn_ref: conn, channel_id: chan} = state)
+       when client in [Caudata.SSHClient.Native, Caudata.LocalClient] and not is_nil(conn) and
+              not is_nil(chan) do
+    state = cancel_heartbeat(state)
+    timer = Process.send_after(self(), :send_heartbeat, @heartbeat_interval_ms)
+    %{state | heartbeat_timer: timer}
   end
 
-  defp cleanup_channel(state), do: do_cleanup_channel(state)
+  defp schedule_heartbeat(state), do: state
+
+  defp cancel_heartbeat(%{heartbeat_timer: timer} = state) when not is_nil(timer) do
+    Process.cancel_timer(timer)
+    %{state | heartbeat_timer: nil}
+  end
+
+  defp cancel_heartbeat(state), do: state
+
+  defp cleanup_channel(state) do
+    state = cancel_heartbeat(state)
+
+    if state.conn_monitor_ref do
+      Process.demonitor(state.conn_monitor_ref, [:flush])
+      do_cleanup_channel(%{state | conn_monitor_ref: nil})
+    else
+      do_cleanup_channel(state)
+    end
+  end
 
   defp do_cleanup_channel(%{conn_ref: conn, pool: pool, lease_ref: lease})
        when is_pid(pool) and not is_nil(conn) and not is_nil(lease) do

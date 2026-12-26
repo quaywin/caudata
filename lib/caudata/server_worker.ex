@@ -10,6 +10,7 @@ defmodule Caudata.ServerWorker do
   @max_active_streams 5
   @health_check_interval 15_000
   @idle_health_check_interval 30_000
+  @heartbeat_interval 15_000
   @idle_pause_delay 60_000
   @activity_timeout 15_000
   @discovery_timeout 15_000
@@ -52,6 +53,7 @@ defmodule Caudata.ServerWorker do
     events_buffer: "",
     validation_channels: %{},
     health_check_timer: nil,
+    heartbeat_timer: nil,
     last_activity_at: nil,
     container_stats_channel_id: nil,
     container_stats_timer: nil,
@@ -486,7 +488,7 @@ defmodule Caudata.ServerWorker do
 
       case state.ssh_client.open_channel(state.conn_ref) do
         {:ok, list_channel_id} ->
-          wrapped_cmd = Caudata.Shell.wrap_sudo(@discovery_cmd, state.profile.password)
+          wrapped_cmd = Caudata.Shell.wrap_supervised_sudo(@discovery_cmd, state.profile.password)
 
           case state.ssh_client.exec(
                  state.conn_ref,
@@ -494,7 +496,10 @@ defmodule Caudata.ServerWorker do
                  wrapped_cmd
                ) do
             :ok ->
-              state = schedule_discovery_timeout(state)
+              state =
+                state
+                |> schedule_discovery_timeout()
+                |> schedule_heartbeat()
 
               {:noreply,
                %{
@@ -854,6 +859,19 @@ defmodule Caudata.ServerWorker do
   end
 
   @impl true
+  def handle_info(:send_heartbeat, state) do
+    if state.conn_ref do
+      [state.events_channel_id, state.metrics_channel_id, state.container_stats_channel_id]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.each(&Caudata.SSHClient.send_heartbeat(state.ssh_client, state.conn_ref, &1))
+
+      {:noreply, schedule_heartbeat(%{state | heartbeat_timer: nil})}
+    else
+      {:noreply, %{state | heartbeat_timer: nil}}
+    end
+  end
+
+  @impl true
   def handle_info(:health_check, state) do
     if state.status == :connected && state.conn_ref do
       has_streaming = state.metrics_channel_id || state.events_channel_id
@@ -1027,7 +1045,7 @@ defmodule Caudata.ServerWorker do
 
     case state.ssh_client.open_channel(conn_ref) do
       {:ok, list_channel_id} ->
-        wrapped_cmd = Caudata.Shell.wrap_sudo(@discovery_cmd, state.profile.password)
+        wrapped_cmd = Caudata.Shell.wrap_supervised_sudo(@discovery_cmd, state.profile.password)
 
         case state.ssh_client.exec(
                conn_ref,
@@ -1035,7 +1053,10 @@ defmodule Caudata.ServerWorker do
                wrapped_cmd
              ) do
           :ok ->
-            state = schedule_discovery_timeout(state)
+            state =
+              state
+              |> schedule_discovery_timeout()
+              |> schedule_heartbeat()
 
             {:noreply,
              %{
@@ -1134,13 +1155,9 @@ defmodule Caudata.ServerWorker do
     duration = System.monotonic_time(:millisecond) - start_time
     Logger.info("Stopped all container workers for #{state.profile.id} in #{duration}ms")
 
-    # 2. Close parent worker's SSH channels and connection cleanly
+    # 2. Close parent worker's SSH channels first, then the connection cleanly
     if state.conn_ref do
-      _ = close_list_channel(state)
-      _ = close_events_channel(state)
-      _ = close_metrics_channel(state)
-      _ = close_container_stats_channel(state)
-      _ = state.ssh_client.close(state.conn_ref)
+      close_parent_channels_and_conn(state)
     end
 
     safe_pool_call(state.pool, :close_all, fn ->
@@ -1213,6 +1230,7 @@ defmodule Caudata.ServerWorker do
       |> cancel_reconnect_timer()
       |> clear_conn_task()
       |> cancel_health_check()
+      |> cancel_heartbeat()
       |> cancel_discovery_timer()
       |> cancel_idle_timer()
 
@@ -1246,11 +1264,17 @@ defmodule Caudata.ServerWorker do
 
     # Close old connections and channels cleanly
     if state.conn_ref do
-      _ = close_list_channel(state)
-      _ = close_events_channel(state)
-      _ = close_metrics_channel(state)
-      _ = close_container_stats_channel(state)
-      _ = state.ssh_client.close(state.conn_ref)
+      if state.ssh_client == Caudata.SSHClient.Native do
+        conn_ref = state.conn_ref
+        channels = active_parent_channels(state)
+        Task.start(fn -> close_native_channels_and_conn(conn_ref, channels) end)
+      else
+        _ = close_list_channel(state)
+        _ = close_events_channel(state)
+        _ = close_metrics_channel(state)
+        _ = close_container_stats_channel(state)
+        _ = state.ssh_client.close(state.conn_ref)
+      end
     end
 
     state =
@@ -1261,6 +1285,7 @@ defmodule Caudata.ServerWorker do
       |> cancel_reconnect_timer()
       |> clear_conn_task()
       |> cancel_health_check()
+      |> cancel_heartbeat()
       |> cancel_discovery_timer()
       |> cancel_idle_timer()
 
@@ -1306,6 +1331,55 @@ defmodule Caudata.ServerWorker do
          telemetry_paused: not state.is_active
      }}
   end
+
+  defp active_parent_channels(state) do
+    [
+      state.list_channel_id,
+      state.events_channel_id,
+      state.metrics_channel_id,
+      state.container_stats_channel_id
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp close_native_channels_and_conn(conn_ref, channels) do
+    if channels != [] do
+      tasks =
+        Enum.map(channels, fn channel_id ->
+          Task.async(fn ->
+            Caudata.SSHClient.Native.close_channel_sync(conn_ref, channel_id, 250)
+          end)
+        end)
+
+      _ = Task.yield_many(tasks, 350)
+      Enum.each(tasks, &Task.shutdown(&1, :brutal_kill))
+    end
+
+    Caudata.SSHClient.Native.close_sync(conn_ref, 250)
+  end
+
+  defp close_parent_channels_and_conn(%{ssh_client: Caudata.SSHClient.Native} = state) do
+    close_native_channels_and_conn(state.conn_ref, active_parent_channels(state))
+  end
+
+  defp close_parent_channels_and_conn(state) do
+    _ = close_list_channel(state)
+    _ = close_events_channel(state)
+    _ = close_metrics_channel(state)
+    _ = close_container_stats_channel(state)
+    _ = state.ssh_client.close(state.conn_ref)
+  end
+
+  defp schedule_heartbeat(%{ssh_client: client, conn_ref: conn} = state)
+       when client in [Caudata.SSHClient.Native, Caudata.LocalClient] and not is_nil(conn) do
+    state = cancel_heartbeat(state)
+    timer = Process.send_after(self(), :send_heartbeat, @heartbeat_interval)
+    %{state | heartbeat_timer: timer}
+  end
+
+  defp schedule_heartbeat(state), do: cancel_heartbeat(state)
+
+  defp cancel_heartbeat(state), do: cancel_timer(state, :heartbeat_timer, :send_heartbeat)
 
   defp close_list_channel(state) do
     if state.list_channel_id && state.conn_ref do
@@ -1434,7 +1508,7 @@ defmodule Caudata.ServerWorker do
           event_cmd =
             "docker events --filter 'type=container' --filter 'event=start' --filter 'event=die' --filter 'event=destroy' --filter 'event=stop' --filter 'event=restart' --format '{{json .}}'"
 
-          wrapped_cmd = Caudata.Shell.wrap_sudo(event_cmd, state.profile.password)
+          wrapped_cmd = Caudata.Shell.wrap_supervised_sudo(event_cmd, state.profile.password)
 
           case state.ssh_client.exec(state.conn_ref, events_channel_id, wrapped_cmd) do
             :ok ->
@@ -1624,8 +1698,7 @@ defmodule Caudata.ServerWorker do
           done
           """
 
-          wrapped_metrics_cmd =
-            "sh -c '#{String.replace(metrics_cmd, "'", "'\\''")} & pid=$!; trap \"kill $pid 2>/dev/null\" EXIT HUP INT TERM; wait $pid 2>/dev/null; kill $pid 2>/dev/null'"
+          wrapped_metrics_cmd = Caudata.Shell.wrap_supervised(metrics_cmd)
 
           case state.ssh_client.exec(state.conn_ref, metrics_channel_id, wrapped_metrics_cmd) do
             :ok ->
@@ -2684,7 +2757,7 @@ defmodule Caudata.ServerWorker do
           cmd =
             "cid=#{quoted_id}; set -- $(docker inspect -f \"{{.State.Pid}} {{.HostConfig.NetworkMode}}\" \"$cid\" 2>/dev/null); cpid=$1; host_net=$2; h_ns=$(readlink /proc/1/ns/net 2>/dev/null || readlink /proc/$$/ns/net 2>/dev/null); prev_cpid=\"\"; diff_ns=0; docker stats --format \"{{.ID}} | {{.CPUPerc}} | {{.MemUsage}}\" \"$cid\" | while IFS= read -r line; do if [ -z \"$cpid\" ] || [ ! -d \"/proc/$cpid\" ]; then set -- $(docker inspect -f \"{{.State.Pid}} {{.HostConfig.NetworkMode}}\" \"$cid\" 2>/dev/null); cpid=$1; host_net=$2; fi; rx_tx=\"0 0\"; if [ \"$host_net\" != \"host\" ] && [ -n \"$cpid\" ] && [ \"$cpid\" -gt 0 ] 2>/dev/null && [ -f \"/proc/$cpid/net/dev\" ]; then if [ \"$cpid\" != \"$prev_cpid\" ]; then prev_cpid=\"$cpid\"; c_ns=$(readlink /proc/$cpid/ns/net 2>/dev/null); if [ -z \"$c_ns\" ] || [ -z \"$h_ns\" ] || [ \"$c_ns\" != \"$h_ns\" ]; then diff_ns=1; else diff_ns=0; fi; fi; if [ \"$diff_ns\" -eq 1 ]; then rx_tx=$(awk \"/:/ && \\$1 !~ /^(lo|docker|veth|br-)/ { sub(/.*:/, \\\"\\\"); rx += \\$1; tx += \\$9 } END { printf \\\"%.0f %.0f\\\\n\\\", rx, tx }\" \"/proc/$cpid/net/dev\" 2>/dev/null); fi; fi; echo \"CONTAINER_METRICS: $line | $rx_tx\"; done"
 
-          wrapped_cmd = Caudata.Shell.wrap_sudo(cmd, state.profile.password)
+          wrapped_cmd = Caudata.Shell.wrap_supervised_sudo(cmd, state.profile.password)
 
           case state.ssh_client.exec(state.conn_ref, stats_channel_id, wrapped_cmd) do
             :ok ->

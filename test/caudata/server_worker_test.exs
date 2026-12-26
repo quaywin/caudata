@@ -2920,7 +2920,8 @@ defmodule Caudata.ServerWorkerTest do
     assert_receive {:opened_events, events_ch}, 1000
     assert_receive {:opened_metrics, metrics_ch}, 1000
     assert_receive {:opened_stats, stats_ch, stats_cmd}, 1000
-    assert stats_cmd =~ "trap 'kill \\$pid 2>/dev/null' EXIT HUP INT TERM"
+    assert stats_cmd =~ "while IFS= read -r _cl; do :; done"
+    assert stats_cmd =~ "_kc TERM"
     assert_receive {:status_updated, "idle-pause-server", :connected}, 1000
 
     # Feed metrics sample and start streaming active container

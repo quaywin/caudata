@@ -408,5 +408,40 @@ defmodule Caudata.ContainerStatsTest do
       refute Map.has_key?(parsed, "systemd:stopped.service")
       refute Map.has_key?(parsed, "launchd:com.example.idle")
     end
+
+    test "removes stale /tmp/.caudata-ctm-* cache files for dead PIDs on startup" do
+      dead_cache = "/tmp/.caudata-ctm-999999"
+      dead_tmp = "/tmp/.caudata-ctm-999999.tmp"
+      live_cache = "/tmp/.caudata-ctm-#{System.pid()}"
+      File.write!(dead_cache, "stale")
+      File.write!(dead_tmp, "stale")
+      File.write!(live_cache, "live")
+
+      on_exit(fn ->
+        File.rm(dead_cache)
+        File.rm(dead_tmp)
+        File.rm(live_cache)
+      end)
+
+      script =
+        ContainerStats.batch_script(["launchd:com.example.worker"])
+        |> String.replace("while true; do", "exit 0\nwhile true; do", global: false)
+
+      bin_dir =
+        Path.join(System.tmp_dir!(), "caudata_ctm_sweep_#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(bin_dir)
+      on_exit(fn -> File.rm_rf!(bin_dir) end)
+      launchctl = Path.join(bin_dir, "launchctl")
+      File.write!(launchctl, "#!/bin/sh\nexit 0\n")
+      File.chmod!(launchctl, 0o755)
+
+      {_out, 0} =
+        System.cmd("sh", ["-c", script], env: [{"PATH", bin_dir <> ":/usr/bin:/bin"}])
+
+      refute File.exists?(dead_cache)
+      refute File.exists?(dead_tmp)
+      assert File.exists?(live_cache)
+    end
   end
 end

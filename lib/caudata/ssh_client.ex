@@ -27,6 +27,19 @@ defmodule Caudata.SSHClient do
   def connection_fatal_error?(_), do: false
 
   @doc """
+  Sends a 1-byte newline heartbeat on supported real SSH/local channels so the
+  remote watchdog stays alive while the client is awake and self-terminates on
+  half-open drops (e.g. laptop sleep / Wi-Fi loss).
+  """
+  def send_heartbeat(Caudata.SSHClient.Native, conn_ref, channel_id),
+    do: Caudata.SSHClient.Native.send_heartbeat(conn_ref, channel_id)
+
+  def send_heartbeat(Caudata.LocalClient, conn_ref, channel_id),
+    do: Caudata.LocalClient.send_heartbeat(conn_ref, channel_id)
+
+  def send_heartbeat(_ssh_client, _conn_ref, _channel_id), do: :ok
+
+  @doc """
   Probes an SSH connection by opening and immediately closing a temporary session channel
   with a bounded timeout. Used for liveness checks when SSH-level `:alive` is unavailable.
   """
@@ -294,6 +307,79 @@ defmodule Caudata.SSHClient do
       end
 
       :ok
+    end
+
+    @doc """
+    Sends a lightweight 1-byte newline heartbeat on an SSH channel stdin.
+    """
+    def send_heartbeat(conn_ref, channel_id) do
+      if conn_alive?(conn_ref) do
+        Task.start(fn ->
+          try do
+            _ = :ssh_connection.send(conn_ref, channel_id, ~c"\n", 1_000)
+          catch
+            _, _ -> :ok
+          end
+        end)
+      end
+
+      :ok
+    end
+
+    @doc """
+    Sends SSH EOF and channel close synchronously within `timeout_ms` so shutdown
+    flushes channel termination before closing the parent SSH connection.
+    """
+    def close_channel_sync(conn_ref, channel_id, timeout_ms \\ 250) do
+      if conn_alive?(conn_ref) do
+        run_bounded(
+          fn ->
+            try do
+              _ = :ssh_connection.send_eof(conn_ref, channel_id)
+            catch
+              _, _ -> :ok
+            end
+
+            try do
+              :ssh_connection.close(conn_ref, channel_id)
+            catch
+              _, _ -> :ok
+            end
+          end,
+          timeout_ms
+        )
+      end
+
+      :ok
+    end
+
+    @doc """
+    Closes an SSH connection synchronously within `timeout_ms`.
+    """
+    def close_sync(conn_ref, timeout_ms \\ 250) do
+      if conn_alive?(conn_ref) do
+        run_bounded(
+          fn ->
+            try do
+              :ssh.close(conn_ref)
+            catch
+              _, _ -> :ok
+            end
+          end,
+          timeout_ms
+        )
+      end
+
+      :ok
+    end
+
+    defp run_bounded(fun, timeout_ms) do
+      task = Task.async(fun)
+
+      case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
+        {:ok, _} -> :ok
+        _ -> :ok
+      end
     end
 
     defp conn_alive?(conn_ref), do: is_pid(conn_ref) and Process.alive?(conn_ref)

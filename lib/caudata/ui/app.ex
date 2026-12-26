@@ -976,11 +976,10 @@ defmodule Caudata.UI.App do
 
         receive do
           {:DOWN, ^ref, :process, ^self_pid, _reason} ->
-            Process.sleep(50)
-            System.halt(0)
+            Caudata.SignalHandler.stop_servers_and_halt(1_500)
         after
           2000 ->
-            System.halt(0)
+            Caudata.SignalHandler.stop_servers_and_halt(1_500)
         end
       end)
     end

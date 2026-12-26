@@ -106,6 +106,44 @@ defmodule Caudata.ServerSupervisor do
     end
   end
 
+  @doc """
+  Terminates all supervised workers in parallel with a bounded deadline so
+  graceful shutdown can flush SSH channel closes without hanging.
+  """
+  def stop_all_workers(timeout_ms \\ 1_500) do
+    case Process.whereis(__MODULE__) do
+      nil ->
+        :ok
+
+      _pid ->
+        children =
+          __MODULE__
+          |> DynamicSupervisor.which_children()
+          |> Enum.flat_map(fn
+            {_id, pid, _type, _modules} when is_pid(pid) -> [pid]
+            _ -> []
+          end)
+
+        if children != [] do
+          tasks =
+            Enum.map(children, fn pid ->
+              Task.async(fn ->
+                try do
+                  DynamicSupervisor.terminate_child(__MODULE__, pid)
+                catch
+                  :exit, _ -> :ok
+                end
+              end)
+            end)
+
+          _ = Task.yield_many(tasks, timeout_ms)
+          Enum.each(tasks, &Task.shutdown(&1, :brutal_kill))
+        end
+
+        :ok
+    end
+  end
+
   @impl true
   def init(_init_arg) do
     DynamicSupervisor.init(strategy: :one_for_one)

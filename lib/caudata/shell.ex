@@ -28,7 +28,7 @@ defmodule Caudata.Shell do
       |> String.replace("$", "\\$")
       |> String.replace("`", "\\`")
 
-    "sh -c \"#{escaped_for_dq}\""
+    "exec sh -c \"#{escaped_for_dq}\""
   end
 
   @doc """
@@ -44,8 +44,7 @@ defmodule Caudata.Shell do
         escaped_password = String.replace(password, "'", "'\\''")
 
         "if command -v sudo >/dev/null 2>&1; then " <>
-          "if true <&0 2>/dev/null; then exec 3<&0; fi; " <>
-          "printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c 'if true <&3 2>/dev/null; then exec 0<&3 3<&-; fi; #{escaped_cmd}' 2>/dev/null || sh -c '#{escaped_cmd}'; " <>
+          "printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c '#{escaped_cmd}' 2>/dev/null || sh -c '#{escaped_cmd}'; " <>
           "else sh -c '#{escaped_cmd}'; fi"
       else
         "if command -v sudo >/dev/null 2>&1; then " <>
@@ -56,30 +55,120 @@ defmodule Caudata.Shell do
     wrap_subshell(inner_script)
   end
 
+  @default_heartbeat_timeout_s 60
+
   @doc """
-  Wraps a long-running streaming command with `sudo` and a signal trap so the remote
-  child process is terminated promptly when the SSH channel closes.
+  Wraps a long-running streaming command without `sudo`, adding a stdin-EOF and
+  heartbeat-timeout watchdog plus signal trap (and `setsid` process-group
+  termination when available) so the remote child process tree exits promptly
+  when the SSH channel closes or goes half-open (e.g. laptop sleep / Wi-Fi drop).
   """
-  @spec wrap_supervised_sudo(String.t(), String.t() | nil) :: String.t()
-  def wrap_supervised_sudo(base_cmd, password \\ nil) when is_binary(base_cmd) do
-    escaped_cmd = String.replace(base_cmd, "'", "'\\''")
+  @spec wrap_supervised(String.t(), pos_integer()) :: String.t()
+  def wrap_supervised(base_cmd, heartbeat_timeout_s \\ @default_heartbeat_timeout_s)
+      when is_binary(base_cmd) and is_integer(heartbeat_timeout_s) and heartbeat_timeout_s > 0 do
+    supervisor = supervised_inner_script(base_cmd, heartbeat_timeout_s)
+    escaped_supervisor = String.replace(supervisor, "'", "'\\''")
+
+    inner_script =
+      "_w=0; if [ -p /dev/stdin ] || [ -S /dev/stdin ]; then _w=1; fi; " <>
+        "exec sh -c '#{escaped_supervisor}' _ \"$_w\""
+
+    wrap_subshell(inner_script)
+  end
+
+  @doc """
+  Wraps a long-running streaming command with `sudo`, a signal trap, `setsid`
+  process-group termination when available, and a stdin-EOF / heartbeat-timeout
+  watchdog inside the privileged shell so the remote child process tree exits
+  promptly when the SSH channel closes or goes half-open (even across `fish`
+  login shells and `sudo`).
+  """
+  @spec wrap_supervised_sudo(String.t(), String.t() | nil, pos_integer()) :: String.t()
+  def wrap_supervised_sudo(
+        base_cmd,
+        password \\ nil,
+        heartbeat_timeout_s \\ @default_heartbeat_timeout_s
+      )
+      when is_binary(base_cmd) and is_integer(heartbeat_timeout_s) and heartbeat_timeout_s > 0 do
+    supervisor = supervised_inner_script(base_cmd, heartbeat_timeout_s)
+    escaped_supervisor = String.replace(supervisor, "'", "'\\''")
 
     inner_script =
       if is_binary(password) and password != "" do
         escaped_password = String.replace(password, "'", "'\\''")
 
-        "if command -v sudo >/dev/null 2>&1; then " <>
-          "if true <&0 2>/dev/null; then exec 3<&0; fi; " <>
-          "printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c 'if true <&3 2>/dev/null; then exec 0<&3 3<&-; fi; exec #{escaped_cmd}'; " <>
-          "else sh -c 'exec #{escaped_cmd}'; fi & " <>
-          "pid=$!; trap 'kill $pid 2>/dev/null' EXIT HUP INT TERM; wait $pid 2>/dev/null; rc=$?; kill $pid 2>/dev/null; exit $rc"
+        "_w=0; if [ -p /dev/stdin ] || [ -S /dev/stdin ]; then _w=1; fi; " <>
+          "_sup='#{escaped_supervisor}'; " <>
+          "if [ \"$(id -u)\" = \"0\" ]; then " <>
+          "exec sh -c \"$_sup\" _ \"$_w\"; " <>
+          "elif command -v sudo >/dev/null 2>&1; then " <>
+          "if sudo -n true 2>/dev/null; then " <>
+          "exec sudo -n sh -c \"$_sup\" _ \"$_w\"; " <>
+          "elif [ \"$_w\" = \"1\" ]; then " <>
+          "_d=$(mktemp -d 2>/dev/null || { _td=\"/tmp/.caudata-in-$$\"; umask 077; mkdir \"$_td\" 2>/dev/null && printf '%s' \"$_td\"; }); " <>
+          "if [ -n \"$_d\" ] && (umask 077; mkfifo \"$_d/in\" 2>/dev/null); then " <>
+          "exec 4<&0; " <>
+          "(printf '%s\\n' '#{escaped_password}'; while IFS= read -r _cl; do printf '\\n'; done) <&4 > \"$_d/in\" & _fp=$!; " <>
+          "exec 3<\"$_d/in\"; rm -rf \"$_d\"; exec 4<&-; " <>
+          "sudo -S -p '' sh -c \"$_sup\" _ 1 <&3 & _sp=$!; " <>
+          "exec 3<&-; " <>
+          "trap 'kill \"$_fp\" 2>/dev/null; kill \"$_sp\" 2>/dev/null' EXIT HUP INT TERM; " <>
+          "wait \"$_sp\" 2>/dev/null; _rc=$?; " <>
+          "trap - EXIT; kill \"$_fp\" 2>/dev/null; wait \"$_fp\" 2>/dev/null; exit \"$_rc\"; " <>
+          "else [ -n \"$_d\" ] && rm -rf \"$_d\"; printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c \"$_sup\" _ 0; fi; " <>
+          "else printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c \"$_sup\" _ 0; fi; " <>
+          "else exec sh -c \"$_sup\" _ \"$_w\"; fi"
       else
-        "if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then " <>
-          "exec sudo -n sh -c 'exec #{escaped_cmd}'; " <>
-          "else exec sh -c 'exec #{escaped_cmd}'; fi & " <>
-          "pid=$!; trap 'kill $pid 2>/dev/null' EXIT HUP INT TERM; wait $pid 2>/dev/null; rc=$?; kill $pid 2>/dev/null; exit $rc"
+        "_w=0; if [ -p /dev/stdin ] || [ -S /dev/stdin ]; then _w=1; fi; " <>
+          "_sup='#{escaped_supervisor}'; " <>
+          "if [ \"$(id -u)\" = \"0\" ]; then " <>
+          "exec sh -c \"$_sup\" _ \"$_w\"; " <>
+          "elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then " <>
+          "exec sudo -n sh -c \"$_sup\" _ \"$_w\"; " <>
+          "else exec sh -c \"$_sup\" _ \"$_w\"; fi"
       end
 
     wrap_subshell(inner_script)
+  end
+
+  defp supervised_inner_script(base_cmd, heartbeat_timeout_s) do
+    escaped_cmd = String.replace(base_cmd, "'", "'\\''")
+    hb = Integer.to_string(heartbeat_timeout_s)
+
+    "_w=\"${1:-0}\"; " <>
+      "_pg=0; " <>
+      "if command -v setsid >/dev/null 2>&1; then " <>
+      "_pg=1; setsid sh -c '#{escaped_cmd}' </dev/null & " <>
+      "else sh -c '#{escaped_cmd}' </dev/null & fi; " <>
+      "_cp=$!; " <>
+      "_kc() { if [ \"$_pg\" = \"1\" ]; then kill \"-$1\" \"-$_cp\" 2>/dev/null || kill \"-$1\" \"$_cp\" 2>/dev/null; else kill \"-$1\" \"$_cp\" 2>/dev/null; fi; }; " <>
+      "_wp=\"\"; " <>
+      "if [ \"$_w\" = \"1\" ]; then " <>
+      "exec 4<&0; " <>
+      "((read -t 1 </dev/null) 2>/dev/null; _rt=$?; " <>
+      "if [ \"$_rt\" != \"2\" ]; then " <>
+      "while IFS= read -t #{hb} -r _cl; do :; done; " <>
+      "elif command -v timeout >/dev/null 2>&1; then " <>
+      "while timeout #{hb} sh -c 'IFS= read -r _cl'; do :; done; " <>
+      "else " <>
+      "while IFS= read -r _cl; do :; done; " <>
+      "fi; " <>
+      "kill -0 \"$_cp\" 2>/dev/null || exit 0; " <>
+      "if [ \"$_pg\" = \"1\" ]; then " <>
+      "kill -TERM \"-$_cp\" 2>/dev/null || kill -TERM \"$_cp\" 2>/dev/null; " <>
+      "sleep 2; " <>
+      "kill -0 \"$_cp\" 2>/dev/null && { kill -KILL \"-$_cp\" 2>/dev/null || kill -KILL \"$_cp\" 2>/dev/null; }; " <>
+      "else " <>
+      "kill -TERM \"$_cp\" 2>/dev/null; " <>
+      "sleep 2; " <>
+      "kill -0 \"$_cp\" 2>/dev/null && kill -KILL \"$_cp\" 2>/dev/null; " <>
+      "fi) <&4 & _wp=$!; exec 4<&-; fi; " <>
+      "_sig=0; " <>
+      "trap '_sig=1; _kc TERM' HUP INT TERM; " <>
+      "trap '[ -n \"$_wp\" ] && kill \"$_wp\" 2>/dev/null; _kc TERM' EXIT; " <>
+      "wait \"$_cp\" 2>/dev/null; _rc=$?; " <>
+      "if [ \"$_sig\" = \"1\" ] && kill -0 \"$_cp\" 2>/dev/null; then sleep 1; kill -0 \"$_cp\" 2>/dev/null && _kc KILL; fi; " <>
+      "[ -n \"$_wp\" ] && kill \"$_wp\" 2>/dev/null && wait \"$_wp\" 2>/dev/null; " <>
+      "trap - EXIT; if [ \"$_sig\" = \"1\" ]; then _kc TERM; fi; exit \"$_rc\""
   end
 end

@@ -26,6 +26,11 @@ defmodule Caudata.LocalClient do
     :ok
   end
 
+  def send_heartbeat(_conn_ref, channel_pid) when is_pid(channel_pid) do
+    send(channel_pid, {:send_data, "\n"})
+    :ok
+  end
+
   @impl true
   def close_channel(_conn_ref, channel_pid) when is_pid(channel_pid) do
     send(channel_pid, :close)
@@ -102,6 +107,17 @@ defmodule Caudata.LocalClient.Channel do
         # Clean up all monitors
         Enum.each(monitors, fn {_pid, ref} -> Process.demonitor(ref, [:flush]) end)
         :ok
+
+      {:send_data, data} ->
+        if port do
+          try do
+            Port.command(port, data)
+          rescue
+            _ -> :ok
+          end
+        end
+
+        loop(port, conn_ref, active_dest, monitors)
 
       :close ->
         if port, do: Port.close(port)

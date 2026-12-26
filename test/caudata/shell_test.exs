@@ -154,6 +154,101 @@ defmodule Caudata.ShellTest do
       end
     end
 
+    test "wrap_supervised_sudo under dash with timeout closes promptly and cleans up watchdog" do
+      case System.find_executable("dash") do
+        nil ->
+          :ok
+
+        dash_path ->
+          tmp_dir =
+            Path.join(System.tmp_dir!(), "caudata-dash-to-#{System.unique_integer([:positive])}")
+
+          File.mkdir_p!(tmp_dir)
+          on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+          timeout_pids_file = Path.join(tmp_dir, "timeout.pids")
+          fake_sh = Path.join(tmp_dir, "sh")
+          fake_sudo = Path.join(tmp_dir, "sudo")
+          fake_timeout = Path.join(tmp_dir, "timeout")
+
+          File.write!(fake_sh, "#!/bin/sh\nexec #{Shell.quote_arg(dash_path)} \"$@\"\n")
+
+          File.write!(fake_sudo, """
+          #!/bin/sh
+          if [ "$1" = "-n" ]; then
+            shift
+            [ "$1" = "true" ] && exit 0
+            exec "$@"
+          fi
+          exit 1
+          """)
+
+          File.write!(fake_timeout, """
+          #!/bin/sh
+          _secs="$1"
+          shift
+          echo $$ >> #{Shell.quote_arg(timeout_pids_file)}
+          exec 5<&0
+          "$@" <&5 &
+          _child=$!
+          exec 5<&-
+          (sleep "$_secs" && kill "$_child" 2>/dev/null) >/dev/null 2>&1 &
+          _timer=$!
+          trap 'kill "$_child" "$_timer" 2>/dev/null; wait "$_child" "$_timer" 2>/dev/null; exit 143' TERM INT HUP
+          wait "$_child"
+          _rc=$?
+          kill "$_timer" 2>/dev/null
+          wait "$_timer" 2>/dev/null
+          exit "$_rc"
+          """)
+
+          Enum.each([fake_sh, fake_sudo, fake_timeout], &File.chmod!(&1, 0o755))
+
+          env = [{~c"PATH", String.to_charlist("#{tmp_dir}:#{System.get_env("PATH")}")}]
+
+          cmd =
+            "i=0; while [ ! -s #{Shell.quote_arg(timeout_pids_file)} ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i+1)); done; printf 'done'"
+
+          wrapped = Shell.wrap_supervised_sudo(cmd, nil, 60)
+
+          port =
+            Port.open({:spawn_executable, dash_path}, [
+              :binary,
+              :exit_status,
+              :stderr_to_stdout,
+              env: env,
+              args: ["-c", wrapped]
+            ])
+
+          timeout_pids =
+            timeout_pids_file
+            |> wait_for_file(1_000)
+            |> String.split("\n", trim: true)
+            |> Enum.map(&String.to_integer/1)
+
+          assert timeout_pids != []
+
+          {out, status} = collect_port_output(port, "", 3_000)
+          assert status == 0
+          assert out == "done"
+
+          # Verify the timeout branch actually ran and left no orphaned watchdog process.
+          Enum.each(timeout_pids, fn pid -> assert wait_until_dead(pid, 2_000) end)
+
+          # Also verify long-running child terminates promptly on stdin close under dash + timeout.
+          pid_file = Path.join(tmp_dir, "child.pid")
+
+          long_wrapped =
+            Shell.wrap_supervised_sudo(
+              "echo $$ > #{Shell.quote_arg(pid_file)}; sleep 30",
+              nil,
+              60
+            )
+
+          assert_killed_on_stdin_close(dash_path, long_wrapped, pid_file, env)
+      end
+    end
+
     test "wrap_supervised_sudo password mode terminates child via unlinked FIFO on stdin close" do
       tmp_dir = Path.join(System.tmp_dir!(), "caudata-sudo-#{System.unique_integer([:positive])}")
       File.mkdir_p!(tmp_dir)

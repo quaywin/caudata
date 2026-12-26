@@ -108,11 +108,12 @@ defmodule Caudata.Shell do
           "_d=$(mktemp -d 2>/dev/null || { _td=\"/tmp/.caudata-in-$$\"; umask 077; mkdir \"$_td\" 2>/dev/null && printf '%s' \"$_td\"; }); " <>
           "if [ -n \"$_d\" ] && (umask 077; mkfifo \"$_d/in\" 2>/dev/null); then " <>
           "exec 4<&0; " <>
-          "(printf '%s\\n' '#{escaped_password}'; while IFS= read -r _cl; do printf '\\n'; done) <&4 > \"$_d/in\" & _fp=$!; " <>
+          "_fp=\"\"; _sp=\"\"; " <>
+          "trap 'rm -rf \"$_d\" 2>/dev/null; [ -n \"$_fp\" ] && kill \"$_fp\" 2>/dev/null; [ -n \"$_sp\" ] && kill \"$_sp\" 2>/dev/null' EXIT HUP INT TERM; " <>
+          "(printf '%s\\n' '#{escaped_password}'; while IFS= read -r _cl; do printf '\\n'; done) <&4 > \"$_d/in\" 2>/dev/null & _fp=$!; " <>
           "exec 3<\"$_d/in\"; rm -rf \"$_d\"; exec 4<&-; " <>
           "sudo -S -p '' sh -c \"$_sup\" _ 1 <&3 & _sp=$!; " <>
           "exec 3<&-; " <>
-          "trap 'kill \"$_fp\" 2>/dev/null; kill \"$_sp\" 2>/dev/null' EXIT HUP INT TERM; " <>
           "wait \"$_sp\" 2>/dev/null; _rc=$?; " <>
           "trap - EXIT; kill \"$_fp\" 2>/dev/null; wait \"$_fp\" 2>/dev/null; exit \"$_rc\"; " <>
           "else [ -n \"$_d\" ] && rm -rf \"$_d\"; printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c \"$_sup\" _ 0; fi; " <>
@@ -145,24 +146,27 @@ defmodule Caudata.Shell do
       "_wp=\"\"; " <>
       "if [ \"$_w\" = \"1\" ]; then " <>
       "exec 4<&0; " <>
-      "((read -t 1 </dev/null) 2>/dev/null; _rt=$?; " <>
+      "(_tp=\"\"; " <>
+      "trap '[ -n \"$_tp\" ] && { kill \"$_tp\" 2>/dev/null; wait \"$_tp\" 2>/dev/null; }; exit 0' HUP INT TERM; " <>
+      "(read -t 1 </dev/null) 2>/dev/null; _rt=$?; " <>
       "if [ \"$_rt\" != \"2\" ]; then " <>
       "while IFS= read -t #{hb} -r _cl; do :; done; " <>
       "elif command -v timeout >/dev/null 2>&1; then " <>
-      "while timeout #{hb} sh -c 'IFS= read -r _cl'; do :; done; " <>
+      "while :; do timeout #{hb} sh -c 'IFS= read -r _cl' <&4 & _tp=$!; wait \"$_tp\" || { _tp=\"\"; break; }; _tp=\"\"; done; " <>
       "else " <>
       "while IFS= read -r _cl; do :; done; " <>
       "fi; " <>
+      "exec 4<&-; " <>
       "kill -0 \"$_cp\" 2>/dev/null || exit 0; " <>
       "if [ \"$_pg\" = \"1\" ]; then " <>
       "kill -TERM \"-$_cp\" 2>/dev/null || kill -TERM \"$_cp\" 2>/dev/null; " <>
-      "sleep 2; " <>
+      "sleep 2 & _tp=$!; wait \"$_tp\"; _tp=\"\"; " <>
       "kill -0 \"$_cp\" 2>/dev/null && { kill -KILL \"-$_cp\" 2>/dev/null || kill -KILL \"$_cp\" 2>/dev/null; }; " <>
       "else " <>
       "kill -TERM \"$_cp\" 2>/dev/null; " <>
-      "sleep 2; " <>
+      "sleep 2 & _tp=$!; wait \"$_tp\"; _tp=\"\"; " <>
       "kill -0 \"$_cp\" 2>/dev/null && kill -KILL \"$_cp\" 2>/dev/null; " <>
-      "fi) <&4 & _wp=$!; exec 4<&-; fi; " <>
+      "fi) <&4 >/dev/null 2>&1 & _wp=$!; exec 4<&-; fi; " <>
       "_sig=0; " <>
       "trap '_sig=1; _kc TERM' HUP INT TERM; " <>
       "trap '[ -n \"$_wp\" ] && kill \"$_wp\" 2>/dev/null; _kc TERM' EXIT; " <>

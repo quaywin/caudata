@@ -370,7 +370,7 @@ defmodule Caudata.ShellTest do
 
       {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(sh_pid)], stderr_to_stdout: true)
       assert wait_until_dead(child_pid, 3_000)
-      Port.close(port)
+      safe_close_port(port)
     end
 
     test "wrap_supervised_sudo password mode removes temp dir when mkfifo fails" do
@@ -495,7 +495,7 @@ defmodule Caudata.ShellTest do
 
       # Keep port/stdin open with NO EOF and NO heartbeat (simulates Mac lid close / half-open TCP).
       assert wait_until_dead(child_pid, 3_500)
-      Port.close(port)
+      safe_close_port(port)
     end
 
     test "wrap_supervised stays alive while heartbeats arrive, then dies when they stop" do
@@ -527,7 +527,7 @@ defmodule Caudata.ShellTest do
 
       # Stop sending heartbeats while keeping port open — child must die.
       assert wait_until_dead(child_pid, 3_500)
-      Port.close(port)
+      safe_close_port(port)
     end
 
     test "wrap_supervised_sudo password mode forwards heartbeats through FIFO and times out on silence" do
@@ -578,7 +578,7 @@ defmodule Caudata.ShellTest do
 
       # Simulate half-open drop (stop heartbeats, keep port open).
       assert wait_until_dead(child_pid, 3_500)
-      Port.close(port)
+      safe_close_port(port)
     end
   end
 
@@ -676,6 +676,12 @@ defmodule Caudata.ShellTest do
     else
       true
     end
+  end
+
+  defp safe_close_port(port) do
+    Port.close(port)
+  rescue
+    ArgumentError -> :ok
   end
 
   defp collect_port_output(port, acc, timeout_ms) do

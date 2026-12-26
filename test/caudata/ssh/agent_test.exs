@@ -80,6 +80,27 @@ defmodule Caudata.SSH.AgentTest do
   end
 
   test "get_live_socket returns :none when no sockets are live" do
+    orig_sock = System.get_env("SSH_AUTH_SOCK")
+    orig_home = System.get_env("HOME")
+    fake_home = "/tmp/caudata_agent_home_#{System.unique_integer([:positive])}"
+
+    on_exit(fn ->
+      if orig_sock do
+        System.put_env("SSH_AUTH_SOCK", orig_sock)
+      else
+        System.delete_env("SSH_AUTH_SOCK")
+      end
+
+      if orig_home do
+        System.put_env("HOME", orig_home)
+      else
+        System.delete_env("HOME")
+      end
+    end)
+
+    System.delete_env("SSH_AUTH_SOCK")
+    System.put_env("HOME", fake_home)
+
     assert Agent.get_live_socket(
              "/tmp/non_existent_#{System.unique_integer([:positive])}.sock",
              100

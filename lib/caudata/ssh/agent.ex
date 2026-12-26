@@ -35,13 +35,19 @@ defmodule Caudata.SSH.Agent do
       end
 
     # Standard fallback paths for environments where $SSH_AUTH_SOCK is not inherited
+    home =
+      case System.get_env("HOME") do
+        dir when is_binary(dir) and dir != "" -> dir
+        _ -> Path.expand("~")
+      end
+
     known_paths =
       case :os.type() do
         {:unix, :darwin} ->
-          [Path.expand("~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")]
+          [Path.expand("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock", home)]
 
         {:unix, :linux} ->
-          [Path.expand("~/.1password/agent.sock")]
+          [Path.expand(".1password/agent.sock", home)]
 
         _ ->
           []

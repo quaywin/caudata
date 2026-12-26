@@ -133,7 +133,7 @@ defmodule Caudata.ShellTest do
 
           cmd = "echo $$ > #{Shell.quote_arg(pid_file)}; sleep 30"
           wrapped = Shell.wrap_supervised_sudo(cmd, nil)
-          assert_killed_on_stdin_close(fish_path, wrapped, pid_file)
+          assert_killed_on_stdin_close(fish_path, wrapped, pid_file, fake_nopass_sudo_env())
       end
     end
 
@@ -150,7 +150,7 @@ defmodule Caudata.ShellTest do
 
           cmd = "echo $$ > #{Shell.quote_arg(pid_file)}; sleep 30"
           wrapped = Shell.wrap_supervised_sudo(cmd, nil)
-          assert_killed_on_stdin_close(dash_path, wrapped, pid_file)
+          assert_killed_on_stdin_close(dash_path, wrapped, pid_file, fake_nopass_sudo_env())
       end
     end
 
@@ -487,14 +487,35 @@ defmodule Caudata.ShellTest do
     end
   end
 
-  defp assert_killed_on_stdin_close(shell_path, wrapped, pid_file) do
-    port =
-      Port.open({:spawn_executable, shell_path}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        args: ["-c", wrapped]
-      ])
+  defp fake_nopass_sudo_env do
+    tmp_dir =
+      Path.join(System.tmp_dir!(), "caudata-nopass-sudo-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp_dir)
+    on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+    fake_sudo = Path.join(tmp_dir, "sudo")
+
+    File.write!(fake_sudo, """
+    #!/bin/sh
+    if [ "$1" = "-n" ]; then
+      shift
+      if [ "$1" = "true" ]; then
+        exit 0
+      fi
+      exec "$@"
+    fi
+    exit 1
+    """)
+
+    File.chmod!(fake_sudo, 0o755)
+    [{~c"PATH", String.to_charlist("#{tmp_dir}:#{System.get_env("PATH")}")}]
+  end
+
+  defp assert_killed_on_stdin_close(shell_path, wrapped, pid_file, env \\ nil) do
+    opts = [:binary, :exit_status, :stderr_to_stdout, args: ["-c", wrapped]]
+    opts = if env, do: [{:env, env} | opts], else: opts
+    port = Port.open({:spawn_executable, shell_path}, opts)
 
     child_pid = wait_for_pid_file(pid_file)
     assert process_alive?(child_pid)

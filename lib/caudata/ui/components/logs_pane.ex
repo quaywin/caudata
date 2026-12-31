@@ -513,7 +513,11 @@ defmodule Caudata.UI.Components.LogsPane do
         container =
           Enum.find(containers, &(to_string(&1.id) == to_string(state.selected_container_id)))
 
-        container_name = if container, do: container.name, else: state.selected_container_id
+        container_name =
+          if container,
+            do: container.name,
+            else: Map.get(state, :selected_container_name) || state.selected_container_id
+
         "#{title_prefix}Logs: #{selected_profile.id} (container: #{container_name})"
       else
         "#{title_prefix}Logs: #{selected_profile.id}"

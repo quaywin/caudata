@@ -30,7 +30,8 @@ defmodule Caudata.ContainerWorker do
     :backfill_status,
     :backfill_logs,
     :backfill_timer,
-    :first_ts
+    :first_ts,
+    stopped_logs_fetched: false
   ]
 
   # Client API
@@ -118,7 +119,8 @@ defmodule Caudata.ContainerWorker do
       backfill_status: if(Keyword.get(opts, :backfill, true), do: :idle, else: :done),
       backfill_logs: [],
       backfill_timer: nil,
-      first_ts: nil
+      first_ts: nil,
+      stopped_logs_fetched: false
     }
 
     {:ok, state}
@@ -197,15 +199,21 @@ defmodule Caudata.ContainerWorker do
         state: Map.get(container, :state, state.state)
     }
 
+    is_stopped =
+      new_state.state in ["exited", "stopped", "dead", "paused"] or
+        String.starts_with?(new_state.status, "Exited")
+
     new_state =
-      if (new_state.channel_id || new_state.reconnect_timer) &&
-           (new_state.state in ["exited", "stopped", "dead", "paused"] or
-              String.starts_with?(new_state.status, "Exited")) do
-        new_state = cancel_reconnect_timer(new_state)
-        new_state = %{new_state | should_stream: false}
-        close_log_channel(new_state)
+      if is_stopped do
+        if new_state.channel_id || new_state.reconnect_timer do
+          new_state = cancel_reconnect_timer(new_state)
+          new_state = %{new_state | should_stream: false}
+          close_log_channel(new_state)
+        else
+          new_state
+        end
       else
-        new_state
+        %{new_state | stopped_logs_fetched: false}
       end
 
     {:noreply, new_state}
@@ -433,8 +441,8 @@ defmodule Caudata.ContainerWorker do
         false
       end
 
-    if is_stopped and has_logs do
-      {:ok, state}
+    if is_stopped and (has_logs or state.stopped_logs_fetched) do
+      {:ok, %{state | should_stream: false}}
     else
       already_streaming? =
         state.channel_id != nil and
@@ -457,10 +465,14 @@ defmodule Caudata.ContainerWorker do
               {{:error, :pool_suspended}, %{state | should_stream: false, reconnect_delay: 1000}}
 
             {:error, reason} ->
-              timer = Process.send_after(self(), :reconnect_stream, 1000)
+              if is_stopped do
+                {{:error, reason}, %{state | should_stream: false, conn_ref: nil}}
+              else
+                timer = Process.send_after(self(), :reconnect_stream, 1000)
 
-              {{:error, reason},
-               %{state | reconnect_timer: timer, conn_ref: conn_ref, reconnect_delay: 2000}}
+                {{:error, reason},
+                 %{state | reconnect_timer: timer, conn_ref: conn_ref, reconnect_delay: 2000}}
+              end
           end
         end
       end
@@ -496,7 +508,8 @@ defmodule Caudata.ContainerWorker do
         0
       end
 
-    next_reconnect_delay = if stable_duration_ms >= 10_000, do: 1000, else: state.reconnect_delay
+    delay = if stable_duration_ms >= 10_000, do: 1000, else: state.reconnect_delay
+    next_reconnect_delay = min(delay * 2, 15_000)
 
     state = %{
       state
@@ -512,12 +525,17 @@ defmodule Caudata.ContainerWorker do
         ((is_pid(state.pool) and Process.alive?(state.pool)) or not is_nil(state.conn_ref))
 
     if can_stream? do
-      Logger.info("Scheduling log stream reconnect for #{state.container_id} in 1000ms")
+      Logger.info("Scheduling log stream reconnect for #{state.container_id} in #{delay}ms")
       state = cancel_reconnect_timer(state)
-      timer = Process.send_after(self(), :reconnect_stream, 1000)
+      timer = Process.send_after(self(), :reconnect_stream, delay)
       %{state | reconnect_timer: timer}
     else
-      %{state | conn_ref: nil, should_stream: false}
+      %{
+        state
+        | conn_ref: nil,
+          should_stream: false,
+          stopped_logs_fetched: is_stopped || state.stopped_logs_fetched
+      }
     end
   end
 

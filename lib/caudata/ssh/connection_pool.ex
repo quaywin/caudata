@@ -319,24 +319,32 @@ defmodule Caudata.SSH.ConnectionPool do
 
   @impl true
   def handle_info({:pool_health_check_result, conn_ref, {:error, reason}}, state) do
-    case Map.get(state.connections, conn_ref) do
-      nil ->
-        {:noreply, state}
+    if match?({:open_error, _, _, _}, reason) do
+      Logger.debug(
+        "Health check channel refused on pooled SSH connection #{inspect(conn_ref)} (#{state.profile.id}): #{inspect(reason)}, keeping connection"
+      )
 
-      conn_info ->
-        Logger.warning(
-          "Health check failed for pooled SSH connection #{inspect(conn_ref)} (#{state.profile.id}): #{inspect(reason)}, purging"
-        )
+      {:noreply, state}
+    else
+      case Map.get(state.connections, conn_ref) do
+        nil ->
+          {:noreply, state}
 
-        if conn_info.monitor_ref, do: Process.demonitor(conn_info.monitor_ref, [:flush])
+        conn_info ->
+          Logger.warning(
+            "Health check failed for pooled SSH connection #{inspect(conn_ref)} (#{state.profile.id}): #{inspect(reason)}, purging"
+          )
 
-        try do
-          state.ssh_client.close(conn_ref)
-        catch
-          _, _ -> :ok
-        end
+          if conn_info.monitor_ref, do: Process.demonitor(conn_info.monitor_ref, [:flush])
 
-        {:noreply, handle_connection_down(state, conn_ref)}
+          try do
+            state.ssh_client.close(conn_ref)
+          catch
+            _, _ -> :ok
+          end
+
+          {:noreply, handle_connection_down(state, conn_ref)}
+      end
     end
   end
 
@@ -487,19 +495,23 @@ defmodule Caudata.SSH.ConnectionPool do
           "Failed to open channel on SSH connection #{inspect(conn_ref)}: #{inspect(reason)}"
         )
 
-        conn_info = Map.get(state.connections, conn_ref)
+        if match?({:open_error, _, _, _}, reason) do
+          {{:error, reason}, state}
+        else
+          conn_info = Map.get(state.connections, conn_ref)
 
-        if conn_info && conn_info.monitor_ref,
-          do: Process.demonitor(conn_info.monitor_ref, [:flush])
+          if conn_info && conn_info.monitor_ref,
+            do: Process.demonitor(conn_info.monitor_ref, [:flush])
 
-        try do
-          state.ssh_client.close(conn_ref)
-        catch
-          _, _ -> :ok
+          try do
+            state.ssh_client.close(conn_ref)
+          catch
+            _, _ -> :ok
+          end
+
+          state = handle_connection_down(state, conn_ref)
+          {{:error, reason}, state}
         end
-
-        state = handle_connection_down(state, conn_ref)
-        {{:error, reason}, state}
     end
   end
 

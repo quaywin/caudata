@@ -14,6 +14,11 @@ defmodule Caudata.ServerWorker do
   @idle_pause_delay 60_000
   @activity_timeout 15_000
   @discovery_timeout 15_000
+  @initial_events_reconnect_delay 2_000
+  @max_events_reconnect_delay 30_000
+  @default_event_refresh_debounce_delay 250
+  @default_refresh_retry_delay 500
+  @max_refresh_retries 3
 
   @docker_discovery_cmd "echo '===DOCKER==='; docker ps -a --no-trunc --format '{{json .}}' 2>/dev/null"
   @os_discovery_cmd "echo '===OS==='; uname -s"
@@ -44,13 +49,33 @@ defmodule Caudata.ServerWorker do
     :list_buffer,
     :active_container_id,
     :active_container_name,
-    :events_channel_id,
-    :enable_events,
-    :metrics_channel_id,
-    :enable_metrics,
-    :metrics,
+    active_container_service_key: nil,
+    events_channel_id: nil,
+    enable_events: nil,
+    metrics_channel_id: nil,
+    enable_metrics: nil,
+    metrics: nil,
     metrics_buffer: "",
     events_buffer: "",
+    events_reconnect_timer: nil,
+    events_reconnect_delay: @initial_events_reconnect_delay,
+    initial_events_reconnect_delay: @initial_events_reconnect_delay,
+    events_opened_at: nil,
+    events_last_exit_status: nil,
+    metrics_reconnect_timer: nil,
+    metrics_reconnect_delay: @initial_events_reconnect_delay,
+    initial_metrics_reconnect_delay: @initial_events_reconnect_delay,
+    metrics_opened_at: nil,
+    container_stats_reconnect_timer: nil,
+    container_stats_reconnect_delay: @initial_events_reconnect_delay,
+    initial_container_stats_reconnect_delay: @initial_events_reconnect_delay,
+    container_stats_opened_at: nil,
+    container_stats_last_exit_status: nil,
+    batch_stats_unsupported: false,
+    event_refresh_timer: nil,
+    event_refresh_debounce_delay: @default_event_refresh_debounce_delay,
+    refresh_retry_count: 0,
+    refresh_retry_delay: @default_refresh_retry_delay,
     validation_channels: %{},
     health_check_timer: nil,
     heartbeat_timer: nil,
@@ -98,6 +123,14 @@ defmodule Caudata.ServerWorker do
   """
   def set_active(pid, active?) when is_boolean(active?) do
     GenServer.cast(pid, {:set_active, active?})
+  end
+
+  @doc """
+  Clears the currently tracked active container (e.g., when explicitly removed and no
+  replacement container is selected).
+  """
+  def clear_active_container(pid) do
+    GenServer.cast(pid, :clear_active_container)
   end
 
   @doc """
@@ -169,6 +202,25 @@ defmodule Caudata.ServerWorker do
       Keyword.get(opts, :stats_debounce_delay) ||
         Application.get_env(:caudata, :stats_debounce_delay, 300)
 
+    event_refresh_delay =
+      Keyword.get(opts, :event_refresh_debounce_delay) ||
+        Application.get_env(
+          :caudata,
+          :event_refresh_debounce_delay,
+          @default_event_refresh_debounce_delay
+        )
+
+    events_reconnect_delay =
+      Keyword.get(opts, :events_reconnect_delay, @initial_events_reconnect_delay)
+
+    metrics_reconnect_delay =
+      Keyword.get(opts, :metrics_reconnect_delay, @initial_events_reconnect_delay)
+
+    container_stats_reconnect_delay =
+      Keyword.get(opts, :container_stats_reconnect_delay, @initial_events_reconnect_delay)
+
+    refresh_retry_delay = Keyword.get(opts, :refresh_retry_delay, @default_refresh_retry_delay)
+
     share_primary_conn = Keyword.get(opts, :share_primary_conn, true)
     # Reserve headroom on the shared primary connection for ServerWorker's
     # discovery, events, metrics, stats, and transient action/health channels.
@@ -208,10 +260,30 @@ defmodule Caudata.ServerWorker do
       list_buffer: "",
       active_container_id: nil,
       active_container_name: nil,
+      active_container_service_key: nil,
       events_channel_id: nil,
       enable_events:
         Keyword.get(opts, :enable_events, Application.get_env(:caudata, :env) != :test),
       events_buffer: "",
+      events_reconnect_timer: nil,
+      events_reconnect_delay: events_reconnect_delay,
+      initial_events_reconnect_delay: events_reconnect_delay,
+      events_opened_at: nil,
+      events_last_exit_status: nil,
+      metrics_reconnect_timer: nil,
+      metrics_reconnect_delay: metrics_reconnect_delay,
+      initial_metrics_reconnect_delay: metrics_reconnect_delay,
+      metrics_opened_at: nil,
+      container_stats_reconnect_timer: nil,
+      container_stats_reconnect_delay: container_stats_reconnect_delay,
+      initial_container_stats_reconnect_delay: container_stats_reconnect_delay,
+      container_stats_opened_at: nil,
+      container_stats_last_exit_status: nil,
+      batch_stats_unsupported: false,
+      event_refresh_timer: nil,
+      event_refresh_debounce_delay: event_refresh_delay,
+      refresh_retry_count: 0,
+      refresh_retry_delay: refresh_retry_delay,
       validation_channels: %{},
       metrics_channel_id: nil,
       metrics_buffer: "",
@@ -329,10 +401,17 @@ defmodule Caudata.ServerWorker do
   def handle_call({:stream_container_logs, container_id}, _from, state) do
     container_id = to_string(container_id)
 
-    active_container_name =
+    {active_container_name, active_container_service_key} =
       case Enum.find(state.containers, &(to_string(&1.id) == container_id)) do
-        nil -> nil
-        c -> to_string(c.name)
+        nil ->
+          if state.active_container_id == container_id do
+            {state.active_container_name, state.active_container_service_key}
+          else
+            {nil, nil}
+          end
+
+        c ->
+          {to_string(c.name), Map.get(c, :service_key)}
       end
 
     new_state =
@@ -340,6 +419,7 @@ defmodule Caudata.ServerWorker do
         state
         | active_container_id: container_id,
           active_container_name: active_container_name,
+          active_container_service_key: active_container_service_key,
           is_active: true
       }
       |> cancel_idle_timer()
@@ -464,11 +544,17 @@ defmodule Caudata.ServerWorker do
         end
 
         if services_changed do
-          restarted_state = close_container_stats_channel(new_state)
+          restarted_state =
+            %{new_state | batch_stats_unsupported: false}
+            |> close_container_stats_channel()
 
-          case start_container_stats_streaming!(restarted_state) do
-            {:ok, started_state} -> {:noreply, started_state}
-            {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+          if restarted_state.telemetry_paused do
+            {:noreply, restarted_state}
+          else
+            case start_container_stats_streaming!(restarted_state) do
+              {:ok, started_state} -> {:noreply, started_state}
+              {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+            end
           end
         else
           {:noreply, new_state}
@@ -480,7 +566,24 @@ defmodule Caudata.ServerWorker do
   end
 
   @impl true
+  def handle_cast(:clear_active_container, state) do
+    {:noreply,
+     %{
+       state
+       | active_container_id: nil,
+         active_container_name: nil,
+         active_container_service_key: nil
+     }}
+  end
+
+  @impl true
   def handle_cast(:refresh_containers, state) do
+    do_refresh_containers(%{state | refresh_retry_count: 0})
+  end
+
+  defp do_refresh_containers(state) do
+    state = cancel_event_refresh_timer(state)
+
     if state.conn_ref do
       state = close_list_channel(state)
 
@@ -505,18 +608,19 @@ defmodule Caudata.ServerWorker do
                %{
                  state
                  | list_channel_id: list_channel_id,
-                   list_buffer: ""
+                   list_buffer: "",
+                   refresh_retry_count: 0
                }}
 
             {:error, reason} ->
               Logger.warning("Failed to exec docker ps on refresh: #{inspect(reason)}")
               state.ssh_client.close_channel(state.conn_ref, list_channel_id)
-              handle_disconnect(state, "Failed to exec discovery on refresh: #{inspect(reason)}")
+              handle_refresh_error(state, reason, "Failed to exec discovery on refresh")
           end
 
         {:error, reason} ->
           Logger.warning("Failed to open channel on refresh: #{inspect(reason)}")
-          handle_disconnect(state, "Failed to open channel on refresh: #{inspect(reason)}")
+          handle_refresh_error(state, reason, "Failed to open channel on refresh")
       end
     else
       if is_nil(state.conn_task_ref) do
@@ -533,6 +637,29 @@ defmodule Caudata.ServerWorker do
          }}
       else
         {:noreply, state}
+      end
+    end
+  end
+
+  defp handle_refresh_error(state, reason, context) do
+    if Caudata.SSHClient.connection_fatal_error?(reason) do
+      handle_disconnect(state, "#{context}: #{inspect(reason)}")
+    else
+      if state.refresh_retry_count < @max_refresh_retries do
+        delay = state.refresh_retry_delay * Integer.pow(2, state.refresh_retry_count)
+
+        Logger.warning(
+          "#{context} on #{state.profile.id} (non-fatal: #{inspect(reason)}); retrying refresh in #{delay}ms"
+        )
+
+        state = %{state | refresh_retry_count: state.refresh_retry_count + 1}
+        {:noreply, schedule_event_refresh(state, delay)}
+      else
+        Logger.warning(
+          "#{context} on #{state.profile.id} (non-fatal: #{inspect(reason)}); max retries reached, keeping SSH connection open"
+        )
+
+        {:noreply, %{state | refresh_retry_count: 0}}
       end
     end
   end
@@ -719,12 +846,18 @@ defmodule Caudata.ServerWorker do
 
   @impl true
   def handle_info(
-        {:ssh_cm, conn_ref, {:exit_status, channel_id, _status}},
+        {:ssh_cm, conn_ref, {:exit_status, channel_id, status}},
         state
       ) do
     cond do
       conn_ref == state.conn_ref && channel_id == state.list_channel_id ->
         {:noreply, state}
+
+      conn_ref == state.conn_ref && channel_id == state.events_channel_id ->
+        {:noreply, %{state | events_last_exit_status: status}}
+
+      conn_ref == state.conn_ref && channel_id == state.container_stats_channel_id ->
+        {:noreply, %{state | container_stats_last_exit_status: status}}
 
       true ->
         {:noreply, state}
@@ -739,28 +872,33 @@ defmodule Caudata.ServerWorker do
     cond do
       conn_ref == state.conn_ref && Map.has_key?(state.validation_channels, channel_id) ->
         {val_entry, remaining_validations} = Map.pop(state.validation_channels, channel_id)
+        state = %{state | validation_channels: remaining_validations}
 
-        case val_entry do
-          {from, action, buffer}
-          when action in [:start, :stop, :restart, :kill, :remove, :inspect] ->
-            GenServer.reply(from, {:ok, String.trim(buffer)})
+        state =
+          case val_entry do
+            {from, action, buffer}
+            when action in [:start, :stop, :restart, :kill, :remove, :inspect] ->
+              GenServer.reply(from, {:ok, String.trim(buffer)})
 
-            if action != :inspect do
-              GenServer.cast(self(), :refresh_containers)
-            end
-
-          {from, buffer} ->
-            result =
-              if String.trim(buffer) == "valid" do
-                :ok
+              if action != :inspect do
+                schedule_event_refresh(state)
               else
-                {:error, :not_readable_or_not_found}
+                state
               end
 
-            GenServer.reply(from, result)
-        end
+            {from, buffer} ->
+              result =
+                if String.trim(buffer) == "valid" do
+                  :ok
+                else
+                  {:error, :not_readable_or_not_found}
+                end
 
-        {:noreply, %{state | validation_channels: remaining_validations}}
+              GenServer.reply(from, result)
+              state
+          end
+
+        {:noreply, state}
 
       conn_ref == state.conn_ref && channel_id == state.list_channel_id ->
         state = cancel_discovery_timer(state)
@@ -770,7 +908,8 @@ defmodule Caudata.ServerWorker do
           state
           | list_channel_id: nil,
             list_buffer: "",
-            telemetry_paused: state.telemetry_paused or not state.is_active
+            telemetry_paused:
+              state.telemetry_paused or (state.status != :connected and not state.is_active)
         }
 
         containers = parse_discovery_output(raw_buffer)
@@ -819,23 +958,122 @@ defmodule Caudata.ServerWorker do
         end
 
       conn_ref == state.conn_ref && channel_id == state.container_stats_channel_id ->
-        Logger.info("SSH Channel closed for container stats on #{state.profile.id}")
+        prev_mode = state.container_stats_mode
+        exit_status = state.container_stats_last_exit_status
+        opened_at = state.container_stats_opened_at
 
-        {:noreply,
-         %{
-           state
-           | container_stats_channel_id: nil,
-             container_stats_buffer: "",
-             container_stats_mode: nil
-         }}
+        Logger.info(
+          "SSH Channel closed for container stats on #{state.profile.id} (mode: #{inspect(prev_mode)}, exit_status: #{inspect(exit_status)})"
+        )
+
+        stable? =
+          is_integer(opened_at) and System.monotonic_time(:millisecond) - opened_at >= 10_000
+
+        state = %{
+          state
+          | container_stats_channel_id: nil,
+            container_stats_buffer: "",
+            container_stats_mode: nil,
+            container_stats_opened_at: nil,
+            container_stats_last_exit_status: nil
+        }
+
+        cond do
+          prev_mode == :batch and exit_status == 0 and not stable? ->
+            state = %{state | batch_stats_unsupported: true}
+
+            if state.enable_metrics and state.status == :connected and not state.telemetry_paused do
+              case start_legacy_container_stats_streaming!(state) do
+                {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+                {:ok, next_state} -> {:noreply, next_state}
+              end
+            else
+              {:noreply, state}
+            end
+
+          true ->
+            state =
+              if stable?,
+                do: %{
+                  state
+                  | container_stats_reconnect_delay: state.initial_container_stats_reconnect_delay
+                },
+                else: state
+
+            should_restart? =
+              state.enable_metrics and state.status == :connected and not state.telemetry_paused and
+                (prev_mode == :batch or
+                   (prev_mode == :legacy and docker_container?(state.active_container_id) and
+                      Map.has_key?(state.container_pids, state.active_container_id)))
+
+            state =
+              if should_restart?,
+                do: schedule_container_stats_reconnect(state),
+                else: state
+
+            {:noreply, state}
+        end
 
       conn_ref == state.conn_ref && channel_id == state.metrics_channel_id ->
         Logger.info("SSH Channel closed for metrics on #{state.profile.id}")
-        {:noreply, %{state | metrics_channel_id: nil}}
+
+        stable? =
+          is_integer(state.metrics_opened_at) and
+            System.monotonic_time(:millisecond) - state.metrics_opened_at >= 10_000
+
+        state = %{
+          state
+          | metrics_channel_id: nil,
+            metrics_buffer: "",
+            metrics_opened_at: nil,
+            metrics_reconnect_delay:
+              if(stable?,
+                do: state.initial_metrics_reconnect_delay,
+                else: state.metrics_reconnect_delay
+              )
+        }
+
+        state =
+          if state.enable_metrics and state.status == :connected and not state.telemetry_paused do
+            schedule_metrics_reconnect(state)
+          else
+            state
+          end
+
+        {:noreply, state}
 
       conn_ref == state.conn_ref && channel_id == state.events_channel_id ->
-        Logger.info("SSH Channel closed for docker events on #{state.profile.id}")
-        {:noreply, %{state | events_channel_id: nil}}
+        Logger.info(
+          "SSH Channel closed for docker events on #{state.profile.id} (exit_status: #{inspect(state.events_last_exit_status)})"
+        )
+
+        stable? =
+          is_integer(state.events_opened_at) and
+            System.monotonic_time(:millisecond) - state.events_opened_at >= 10_000
+
+        exit_status = state.events_last_exit_status
+
+        state = %{
+          state
+          | events_channel_id: nil,
+            events_buffer: "",
+            events_opened_at: nil,
+            events_last_exit_status: nil,
+            events_reconnect_delay:
+              if(stable?,
+                do: state.initial_events_reconnect_delay,
+                else: state.events_reconnect_delay
+              )
+        }
+
+        state =
+          if state.enable_events and state.status == :connected and exit_status != 127 do
+            schedule_events_reconnect(state)
+          else
+            state
+          end
+
+        {:noreply, state}
 
       conn_ref == state.conn_ref && channel_id == conn_ref ->
         Logger.info("SSH Connection closed for #{state.profile.id}")
@@ -906,14 +1144,24 @@ defmodule Caudata.ServerWorker do
 
   @impl true
   def handle_info({:health_check_result, conn_ref, {:error, reason}}, state) do
-    if state.status == :connected && state.conn_ref == conn_ref do
-      Logger.warning(
-        "Health check failed for #{state.profile.id}: #{inspect(reason)}, treating as disconnected"
-      )
+    cond do
+      state.status == :connected && state.conn_ref == conn_ref &&
+          match?({:open_error, _, _, _}, reason) ->
+        Logger.debug(
+          "Health check channel refused for #{state.profile.id}: #{inspect(reason)}, connection is alive"
+        )
 
-      handle_disconnect(state, "Health check failed: #{inspect(reason)}")
-    else
-      {:noreply, state}
+        {:noreply, %{state | last_activity_at: System.system_time(:millisecond)}}
+
+      state.status == :connected && state.conn_ref == conn_ref ->
+        Logger.warning(
+          "Health check failed for #{state.profile.id}: #{inspect(reason)}, treating as disconnected"
+        )
+
+        handle_disconnect(state, "Health check failed: #{inspect(reason)}")
+
+      true ->
+        {:noreply, state}
     end
   end
 
@@ -935,6 +1183,68 @@ defmodule Caudata.ServerWorker do
   end
 
   @impl true
+  def handle_info(:run_event_refresh, state) do
+    state = %{state | event_refresh_timer: nil}
+
+    if state.conn_ref do
+      do_refresh_containers(state)
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:restart_events_channel, state) do
+    state = %{state | events_reconnect_timer: nil}
+
+    if state.enable_events and state.status == :connected and not is_nil(state.conn_ref) and
+         is_nil(state.events_channel_id) do
+      case start_docker_events_listener!(state) do
+        {:disconnect, disc_state, reason} ->
+          handle_disconnect(disc_state, reason)
+
+        {:ok, %{events_channel_id: nil} = next_state} ->
+          {:noreply, next_state}
+
+        {:ok, next_state} ->
+          {:noreply, schedule_event_refresh(next_state)}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:restart_metrics_channel, state) do
+    state = %{state | metrics_reconnect_timer: nil}
+
+    if state.enable_metrics and state.status == :connected and not state.telemetry_paused and
+         not is_nil(state.conn_ref) and is_nil(state.metrics_channel_id) do
+      case start_metrics_streaming!(state) do
+        {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+        {:ok, next_state} -> {:noreply, next_state}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:restart_container_stats_channel, state) do
+    state = %{state | container_stats_reconnect_timer: nil}
+
+    if state.enable_metrics and state.status == :connected and not state.telemetry_paused and
+         not is_nil(state.conn_ref) and is_nil(state.container_stats_channel_id) do
+      case start_container_stats_streaming!(state) do
+        {:disconnect, disc_state, reason} -> handle_disconnect(disc_state, reason)
+        {:ok, next_state} -> {:noreply, next_state}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
   def handle_info(:enter_idle, state) do
     state = %{state | idle_timer: nil}
 
@@ -945,6 +1255,8 @@ defmodule Caudata.ServerWorker do
         state
         |> cancel_container_stats_timer()
         |> cancel_log_stream_timer()
+        |> cancel_metrics_reconnect_timer()
+        |> cancel_container_stats_reconnect_timer()
         |> close_metrics_channel(clear_metrics?: false)
         |> close_container_stats_channel()
 
@@ -1039,9 +1351,15 @@ defmodule Caudata.ServerWorker do
     end
 
     # Reset stale server-level monitoring channels so they re-subscribe on the new connection
-    state = close_metrics_channel(state)
-    state = close_events_channel(state)
-    state = close_container_stats_channel(state)
+    state =
+      state
+      |> cancel_event_refresh_timer()
+      |> cancel_events_reconnect_timer()
+      |> cancel_metrics_reconnect_timer()
+      |> cancel_container_stats_reconnect_timer()
+      |> close_metrics_channel()
+      |> close_events_channel()
+      |> close_container_stats_channel()
 
     case state.ssh_client.open_channel(conn_ref) do
       {:ok, list_channel_id} ->
@@ -1066,7 +1384,17 @@ defmodule Caudata.ServerWorker do
                  list_channel_id: list_channel_id,
                  list_buffer: "",
                  reconnect_delay: @initial_reconnect_delay,
-                 auth_failures: 0
+                 auth_failures: 0,
+                 events_reconnect_delay: state.initial_events_reconnect_delay,
+                 events_opened_at: nil,
+                 events_last_exit_status: nil,
+                 metrics_reconnect_delay: state.initial_metrics_reconnect_delay,
+                 metrics_opened_at: nil,
+                 container_stats_reconnect_delay: state.initial_container_stats_reconnect_delay,
+                 container_stats_opened_at: nil,
+                 container_stats_last_exit_status: nil,
+                 batch_stats_unsupported: false,
+                 refresh_retry_count: 0
              }}
 
           {:error, reason} ->
@@ -1126,6 +1454,10 @@ defmodule Caudata.ServerWorker do
       |> cancel_containers_broadcast_timer()
       |> cancel_discovery_timer()
       |> cancel_idle_timer()
+      |> cancel_event_refresh_timer()
+      |> cancel_events_reconnect_timer()
+      |> cancel_metrics_reconnect_timer()
+      |> cancel_container_stats_reconnect_timer()
 
     # Demonitor connection if any
     if state.conn_monitor_ref do
@@ -1233,6 +1565,10 @@ defmodule Caudata.ServerWorker do
       |> cancel_heartbeat()
       |> cancel_discovery_timer()
       |> cancel_idle_timer()
+      |> cancel_event_refresh_timer()
+      |> cancel_events_reconnect_timer()
+      |> cancel_metrics_reconnect_timer()
+      |> cancel_container_stats_reconnect_timer()
 
     safe_pool_call(state.pool, :suspend, fn ->
       Caudata.SSH.ConnectionPool.suspend(state.pool)
@@ -1288,6 +1624,10 @@ defmodule Caudata.ServerWorker do
       |> cancel_heartbeat()
       |> cancel_discovery_timer()
       |> cancel_idle_timer()
+      |> cancel_event_refresh_timer()
+      |> cancel_events_reconnect_timer()
+      |> cancel_metrics_reconnect_timer()
+      |> cancel_container_stats_reconnect_timer()
 
     # Stop all container streams asynchronously without blocking on individual worker calls
     Enum.each(state.container_pids, fn {_id, pid} ->
@@ -1318,7 +1658,19 @@ defmodule Caudata.ServerWorker do
          discovery_timer: nil,
          list_channel_id: nil,
          events_channel_id: nil,
+         events_buffer: "",
+         events_opened_at: nil,
+         events_last_exit_status: nil,
+         events_reconnect_delay: state.initial_events_reconnect_delay,
+         metrics_reconnect_delay: state.initial_metrics_reconnect_delay,
+         metrics_opened_at: nil,
+         container_stats_reconnect_delay: state.initial_container_stats_reconnect_delay,
+         container_stats_opened_at: nil,
+         container_stats_last_exit_status: nil,
+         batch_stats_unsupported: false,
+         refresh_retry_count: 0,
          metrics_channel_id: nil,
+         metrics_buffer: "",
          container_stats_channel_id: nil,
          container_stats_buffer: "",
          container_stats_mode: nil,
@@ -1394,7 +1746,13 @@ defmodule Caudata.ServerWorker do
       state.ssh_client.close_channel(state.conn_ref, state.events_channel_id)
     end
 
-    %{state | events_channel_id: nil, events_buffer: ""}
+    %{
+      state
+      | events_channel_id: nil,
+        events_buffer: "",
+        events_opened_at: nil,
+        events_last_exit_status: nil
+    }
   end
 
   defp start_monitoring_channels(state) do
@@ -1414,7 +1772,8 @@ defmodule Caudata.ServerWorker do
     with {:ok, state} <- start_metrics_streaming(state),
          {:ok, state} <- maybe_update_container_stats_stream(state) do
       state =
-        if state.active_container_id do
+        if state.active_container_id || state.active_container_name ||
+             state.active_container_service_key do
           resume_active_container_stream(state, state.containers)
         else
           state
@@ -1427,62 +1786,81 @@ defmodule Caudata.ServerWorker do
     end
   end
 
-  defp resume_active_container_stream(%{active_container_id: nil} = state, _all_containers),
-    do: state
+  defp resume_active_container_stream(
+         %{
+           active_container_id: nil,
+           active_container_name: nil,
+           active_container_service_key: nil
+         } = state,
+         _all_containers
+       ),
+       do: state
 
   defp resume_active_container_stream(state, all_containers) do
-    # Look for active container by ID first, then by name if ID changed (e.g. rebuild across disconnect)
+    # Look for active container by ID first, then by exact name, then by Docker service label
     active_c =
-      Enum.find(all_containers, fn c ->
-        to_string(c.id) == state.active_container_id or
-          (state.active_container_name != nil and
-             to_string(c.name) == state.active_container_name)
-      end)
+      (state.active_container_id &&
+         Enum.find(all_containers, &(to_string(&1.id) == state.active_container_id))) ||
+        (state.active_container_name &&
+           Enum.find(all_containers, &(to_string(&1.name) == state.active_container_name))) ||
+        (state.active_container_service_key &&
+           (Enum.find(
+              all_containers,
+              &(Map.get(&1, :service_key) == state.active_container_service_key and
+                  Map.get(&1, :state) == "running")
+            ) ||
+              Enum.find(
+                all_containers,
+                &(Map.get(&1, :service_key) == state.active_container_service_key)
+              )))
 
     if active_c do
       old_id = state.active_container_id
       new_id = to_string(active_c.id)
+      new_name = to_string(active_c.name)
+      new_service_key = Map.get(active_c, :service_key) || state.active_container_service_key
 
       state =
         if old_id != new_id do
           Logger.info(
-            "Container rebuilt across disconnect: #{old_id} -> #{new_id} for #{state.active_container_name}"
+            "Container rebuilt across disconnect: #{inspect(old_id)} -> #{new_id} for #{new_name}"
           )
 
           Phoenix.PubSub.broadcast(
             Caudata.PubSub,
             "servers",
-            {:container_rebuilt, state.profile.id, state.active_container_name, old_id, new_id}
+            {:container_rebuilt, state.profile.id, new_name, old_id, new_id}
           )
 
           if Process.whereis(Caudata.LogStore) do
             Caudata.LogStore.clear_logs("#{state.profile.id}/#{new_id}")
           end
 
-          %{state | active_container_id: new_id}
-        else
-          state
-        end
-
-      is_stopped =
-        active_c.state in ["exited", "stopped", "dead", "paused"] or
-          String.starts_with?(active_c.status, "Exited")
-
-      if not is_stopped do
-        case Map.fetch(state.container_pids, state.active_container_id) do
-          {:ok, pid} ->
-            # Async cast keeps ServerWorker unblocked and strictly ordered behind :stop_streaming.
-            Caudata.ContainerWorker.start_streaming_async(pid, state.conn_ref)
+          %{
             state
-
-          :error ->
-            %{state | active_container_id: nil}
+            | active_container_id: new_id,
+              active_container_name: new_name,
+              active_container_service_key: new_service_key
+          }
+        else
+          %{state | active_container_service_key: new_service_key}
         end
-      else
-        state
+
+      # Delegate stopped-container log-fetching to ContainerWorker so newly rebuilt
+      # containers that exited before discovery completes still fetch their crash logs.
+      case Map.fetch(state.container_pids, state.active_container_id) do
+        {:ok, pid} ->
+          # Async cast keeps ServerWorker unblocked and strictly ordered behind :stop_streaming.
+          Caudata.ContainerWorker.start_streaming_async(pid, state.conn_ref)
+          state
+
+        :error ->
+          state
       end
     else
-      %{state | active_container_id: nil}
+      # Preserve active_container_id / active_container_name / active_container_service_key
+      # so a subsequent refresh or reconnect after a rebuild gap can still match and resume.
+      state
     end
   end
 
@@ -1500,6 +1878,8 @@ defmodule Caudata.ServerWorker do
   end
 
   defp start_docker_events_listener!(state) do
+    state = cancel_events_reconnect_timer(state)
+
     if state.enable_events && state.conn_ref do
       Logger.info("Starting docker events listener for #{state.profile.id}...")
 
@@ -1512,7 +1892,14 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, events_channel_id, wrapped_cmd) do
             :ok ->
-              {:ok, %{state | events_channel_id: events_channel_id, events_buffer: ""}}
+              {:ok,
+               %{
+                 state
+                 | events_channel_id: events_channel_id,
+                   events_buffer: "",
+                   events_opened_at: System.monotonic_time(:millisecond),
+                   events_last_exit_status: nil
+               }}
 
             {:error, reason} ->
               Logger.warning(
@@ -1520,7 +1907,11 @@ defmodule Caudata.ServerWorker do
               )
 
               state.ssh_client.close_channel(state.conn_ref, events_channel_id)
-              maybe_fatal_disconnect(state, reason, "Failed to exec docker events")
+
+              case maybe_fatal_disconnect(state, reason, "Failed to exec docker events") do
+                {:ok, next_state} -> {:ok, schedule_events_reconnect(next_state)}
+                other -> other
+              end
           end
 
         {:error, reason} ->
@@ -1528,7 +1919,10 @@ defmodule Caudata.ServerWorker do
             "Failed to open channel for docker events on #{state.profile.id}: #{inspect(reason)}"
           )
 
-          maybe_fatal_disconnect(state, reason, "Failed to open docker events channel")
+          case maybe_fatal_disconnect(state, reason, "Failed to open docker events channel") do
+            {:ok, next_state} -> {:ok, schedule_events_reconnect(next_state)}
+            other -> other
+          end
       end
     else
       {:ok, state}
@@ -1536,14 +1930,16 @@ defmodule Caudata.ServerWorker do
   end
 
   defp close_metrics_channel(state, opts \\ []) do
+    state = cancel_metrics_reconnect_timer(state)
+
     if state.metrics_channel_id && state.conn_ref do
       state.ssh_client.close_channel(state.conn_ref, state.metrics_channel_id)
     end
 
     if Keyword.get(opts, :clear_metrics?, true) do
-      %{state | metrics_channel_id: nil, metrics_buffer: "", metrics: nil}
+      %{state | metrics_channel_id: nil, metrics_buffer: "", metrics: nil, metrics_opened_at: nil}
     else
-      %{state | metrics_channel_id: nil, metrics_buffer: ""}
+      %{state | metrics_channel_id: nil, metrics_buffer: "", metrics_opened_at: nil}
     end
   end
 
@@ -1558,6 +1954,8 @@ defmodule Caudata.ServerWorker do
   end
 
   defp start_metrics_streaming!(state) do
+    state = cancel_metrics_reconnect_timer(state)
+
     if state.enable_metrics && state.conn_ref do
       Logger.info("Starting real-time metrics collector for #{state.profile.id}...")
 
@@ -1702,7 +2100,13 @@ defmodule Caudata.ServerWorker do
 
           case state.ssh_client.exec(state.conn_ref, metrics_channel_id, wrapped_metrics_cmd) do
             :ok ->
-              {:ok, %{state | metrics_channel_id: metrics_channel_id, metrics_buffer: ""}}
+              {:ok,
+               %{
+                 state
+                 | metrics_channel_id: metrics_channel_id,
+                   metrics_buffer: "",
+                   metrics_opened_at: System.monotonic_time(:millisecond)
+               }}
 
             {:error, reason} ->
               Logger.warning(
@@ -1710,7 +2114,11 @@ defmodule Caudata.ServerWorker do
               )
 
               state.ssh_client.close_channel(state.conn_ref, metrics_channel_id)
-              maybe_fatal_disconnect(state, reason, "Failed to exec metrics command")
+
+              case maybe_fatal_disconnect(state, reason, "Failed to exec metrics command") do
+                {:ok, next_state} -> {:ok, schedule_metrics_reconnect(next_state)}
+                other -> other
+              end
           end
 
         {:error, reason} ->
@@ -1718,7 +2126,10 @@ defmodule Caudata.ServerWorker do
             "Failed to open channel for metrics on #{state.profile.id}: #{inspect(reason)}"
           )
 
-          maybe_fatal_disconnect(state, reason, "Failed to open metrics channel")
+          case maybe_fatal_disconnect(state, reason, "Failed to open metrics channel") do
+            {:ok, next_state} -> {:ok, schedule_metrics_reconnect(next_state)}
+            other -> other
+          end
       end
     else
       {:ok, state}
@@ -2018,10 +2429,10 @@ defmodule Caudata.ServerWorker do
 
         attributes = Map.get(actor, "Attributes") || %{}
         name = Map.get(attributes, "name")
-        image = Map.get(attributes, "image", "")
+        service_key = extract_service_key(attributes)
 
         if status && id && name do
-          process_parsed_event(state, status, id, name, image)
+          process_parsed_event(state, status, id, name, service_key)
         else
           state
         end
@@ -2031,16 +2442,28 @@ defmodule Caudata.ServerWorker do
     end
   end
 
-  defp process_parsed_event(state, "start", id, name, _image) do
-    # If the rebuilt container is the one currently being viewed, transition the
-    # active container id so log streaming follows the new container. The full
-    # list refresh triggered below will resume streaming for it once `docker ps`
-    # confirms the new container exists.
+  defp process_parsed_event(state, "start", id, name, service_key) do
+    # If the rebuilt container replaces the one currently being viewed (by exact name
+    # or by Docker service label when the old container is no longer running), transition
+    # active tracking so log streaming follows the new container once refresh confirms it.
+    same_name_rebuild? =
+      state.active_container_name != nil && state.active_container_name == name &&
+        state.active_container_id != id
+
+    same_service_rebuild? =
+      state.active_container_service_key != nil &&
+        service_key == state.active_container_service_key &&
+        state.active_container_id != id &&
+        not active_container_present?(state) &&
+        not container_present?(state, id)
+
     state =
-      if state.active_container_name == name && state.active_container_id != id do
+      if same_name_rebuild? or same_service_rebuild? do
         old_active_id = state.active_container_id
 
-        Logger.info("Docker container rebuilt: #{old_active_id} -> #{id} for name: #{name}")
+        Logger.info(
+          "Docker container rebuilt: #{inspect(old_active_id)} -> #{id} for name: #{name}"
+        )
 
         Phoenix.PubSub.broadcast(
           Caudata.PubSub,
@@ -2054,25 +2477,22 @@ defmodule Caudata.ServerWorker do
           Caudata.LogStore.clear_logs(source_id)
         end
 
-        %{state | active_container_id: id}
+        %{
+          state
+          | active_container_id: id,
+            active_container_name: name,
+            active_container_service_key: service_key || state.active_container_service_key
+        }
       else
         state
       end
 
-    # Always reload the authoritative container list (re-runs `docker ps` and
-    # re-merges custom file logs) instead of incrementally patching it. A rebuild
-    # changes the container id, and an incremental patch can leave the sidebar out
-    # of sync (e.g. file log entries becoming unselectable afterwards). The full
-    # refresh guarantees a consistent list.
-    #
-    # Overlapping refreshes are safe: each refresh closes the previous list
-    # channel and opens a new one, and the channel-id guard in handle_info only
-    # processes data for the latest channel.
-    GenServer.cast(self(), :refresh_containers)
-    state
+    # Always reload the authoritative container list (coalesced across rapid bursts)
+    # instead of incrementally patching it.
+    schedule_event_refresh(state)
   end
 
-  defp process_parsed_event(state, "die", id, _name, _image) do
+  defp process_parsed_event(state, "die", id, _name, _service_key) do
     case Map.fetch(state.container_pids, id) do
       {:ok, pid} ->
         if Process.alive?(pid) do
@@ -2100,7 +2520,7 @@ defmodule Caudata.ServerWorker do
     sync_container_workers(state, updated_containers)
   end
 
-  defp process_parsed_event(state, "destroy", id, _name, _image) do
+  defp process_parsed_event(state, "destroy", id, _name, _service_key) do
     case Map.fetch(state.container_pids, id) do
       {:ok, pid} ->
         if Process.alive?(pid) do
@@ -2114,19 +2534,118 @@ defmodule Caudata.ServerWorker do
 
     updated_containers = Enum.reject(state.containers, &(&1.id == id))
     state = drop_container_stat_samples(state, id)
-    sync_container_workers(state, updated_containers)
+    state = sync_container_workers(state, updated_containers)
+
+    # Blue-green switchover: if the active container was destroyed and a running
+    # replacement with the same Docker service label already exists, follow it.
+    if state.active_container_id == id && state.active_container_service_key != nil do
+      case Enum.find(
+             state.containers,
+             &(Map.get(&1, :service_key) == state.active_container_service_key and
+                 Map.get(&1, :state) == "running")
+           ) do
+        nil ->
+          state
+
+        replacement ->
+          new_id = to_string(replacement.id)
+          new_name = to_string(replacement.name)
+
+          Logger.info(
+            "Docker blue-green container switchover: #{id} -> #{new_id} for name: #{new_name}"
+          )
+
+          Phoenix.PubSub.broadcast(
+            Caudata.PubSub,
+            "servers",
+            {:container_rebuilt, state.profile.id, new_name, id, new_id}
+          )
+
+          state = %{state | active_container_id: new_id, active_container_name: new_name}
+
+          if not state.telemetry_paused do
+            case Map.fetch(state.container_pids, new_id) do
+              {:ok, pid} -> Caudata.ContainerWorker.start_streaming_async(pid, state.conn_ref)
+              :error -> :ok
+            end
+          end
+
+          state
+      end
+    else
+      state
+    end
   end
 
-  defp process_parsed_event(state, "stop", id, name, image) do
-    process_parsed_event(state, "die", id, name, image)
+  defp process_parsed_event(state, "stop", id, name, service_key) do
+    process_parsed_event(state, "die", id, name, service_key)
   end
 
-  defp process_parsed_event(state, "restart", id, name, image) do
-    process_parsed_event(state, "start", id, name, image)
+  defp process_parsed_event(state, "restart", id, name, service_key) do
+    process_parsed_event(state, "start", id, name, service_key)
   end
 
-  defp process_parsed_event(state, _status, _id, _name, _image) do
+  defp process_parsed_event(state, _status, _id, _name, _service_key) do
     state
+  end
+
+  defp active_container_present?(%{active_container_id: nil}), do: false
+  defp active_container_present?(state), do: container_present?(state, state.active_container_id)
+
+  defp container_present?(state, id) do
+    id_str = to_string(id)
+    Enum.any?(state.containers, &(to_string(&1.id) == id_str))
+  end
+
+  defp parse_docker_labels(labels) when is_map(labels), do: labels
+
+  defp parse_docker_labels(labels) when is_binary(labels) and labels != "" do
+    labels
+    |> String.split(",", trim: true)
+    |> Enum.reduce(%{}, fn entry, acc ->
+      case String.split(entry, "=", parts: 2) do
+        [k, v] when k != "" -> Map.put(acc, k, v)
+        _ -> acc
+      end
+    end)
+  end
+
+  defp parse_docker_labels(_), do: %{}
+
+  defp extract_service_key(labels) when is_map(labels) do
+    cond do
+      is_binary(labels["com.docker.swarm.service.name"]) and
+          labels["com.docker.swarm.service.name"] != "" ->
+        {:swarm, labels["com.docker.swarm.service.name"]}
+
+      is_binary(labels["coolify.applicationId"]) and labels["coolify.applicationId"] != "" ->
+        {:coolify_app, labels["coolify.applicationId"]}
+
+      is_binary(labels["coolify.resourceName"]) and labels["coolify.resourceName"] != "" ->
+        {:coolify_resource, labels["coolify.resourceName"]}
+
+      is_binary(labels["com.docker.compose.project"]) and
+        labels["com.docker.compose.project"] != "" and
+        is_binary(labels["com.docker.compose.service"]) and
+          labels["com.docker.compose.service"] != "" ->
+        {:compose, labels["com.docker.compose.project"], labels["com.docker.compose.service"]}
+
+      is_binary(labels["service"]) and labels["service"] != "" and
+        is_binary(labels["role"]) and labels["role"] != "" ->
+        {:kamal, labels["service"], labels["role"]}
+
+      true ->
+        nil
+    end
+  end
+
+  defp extract_service_key(_), do: nil
+
+  defp maybe_put_service_key(container, labels_raw) do
+    case labels_raw |> parse_docker_labels() |> extract_service_key() do
+      nil -> container
+      key -> Map.put(container, :service_key, key)
+    end
   end
 
   defp parse_discovery_output(buffer) do
@@ -2192,6 +2711,7 @@ defmodule Caudata.ServerWorker do
                   status: Map.get(map, "Status", ""),
                   state: Map.get(map, "State", "")
                 }
+                |> maybe_put_service_key(Map.get(map, "Labels"))
               ]
 
             _ ->
@@ -2268,6 +2788,7 @@ defmodule Caudata.ServerWorker do
                 status: Map.get(map, "Status", ""),
                 state: Map.get(map, "State", "")
               }
+              |> maybe_put_service_key(Map.get(map, "Labels"))
             ]
 
           _ ->
@@ -2330,6 +2851,67 @@ defmodule Caudata.ServerWorker do
   defp cancel_reconnect_timer(state), do: cancel_timer(state, :reconnect_timer, :reconnect)
 
   defp cancel_idle_timer(state), do: cancel_timer(state, :idle_timer, :enter_idle)
+
+  defp cancel_event_refresh_timer(state),
+    do: cancel_timer(state, :event_refresh_timer, :run_event_refresh)
+
+  defp cancel_events_reconnect_timer(state),
+    do: cancel_timer(state, :events_reconnect_timer, :restart_events_channel)
+
+  defp cancel_metrics_reconnect_timer(state),
+    do: cancel_timer(state, :metrics_reconnect_timer, :restart_metrics_channel)
+
+  defp cancel_container_stats_reconnect_timer(state),
+    do: cancel_timer(state, :container_stats_reconnect_timer, :restart_container_stats_channel)
+
+  defp schedule_event_refresh(state) do
+    if state.event_refresh_debounce_delay == 0 do
+      GenServer.cast(self(), :refresh_containers)
+      state
+    else
+      schedule_event_refresh(state, state.event_refresh_debounce_delay)
+    end
+  end
+
+  defp schedule_event_refresh(state, delay) when is_integer(delay) and delay >= 0 do
+    if state.event_refresh_timer do
+      state
+    else
+      timer = Process.send_after(self(), :run_event_refresh, delay)
+      %{state | event_refresh_timer: timer}
+    end
+  end
+
+  defp schedule_events_reconnect(state) do
+    state = cancel_events_reconnect_timer(state)
+    delay = state.events_reconnect_delay
+    next_delay = min(delay * 2, @max_events_reconnect_delay)
+    Logger.info("Scheduling docker events reconnect for #{state.profile.id} in #{delay}ms")
+    timer = Process.send_after(self(), :restart_events_channel, delay)
+    %{state | events_reconnect_timer: timer, events_reconnect_delay: next_delay}
+  end
+
+  defp schedule_metrics_reconnect(state) do
+    state = cancel_metrics_reconnect_timer(state)
+    delay = state.metrics_reconnect_delay
+    next_delay = min(delay * 2, @max_events_reconnect_delay)
+    Logger.info("Scheduling metrics channel reconnect for #{state.profile.id} in #{delay}ms")
+    timer = Process.send_after(self(), :restart_metrics_channel, delay)
+    %{state | metrics_reconnect_timer: timer, metrics_reconnect_delay: next_delay}
+  end
+
+  defp schedule_container_stats_reconnect(state) do
+    state = cancel_container_stats_reconnect_timer(state)
+    delay = state.container_stats_reconnect_delay
+    next_delay = min(delay * 2, @max_events_reconnect_delay)
+
+    Logger.info(
+      "Scheduling container stats channel reconnect for #{state.profile.id} in #{delay}ms"
+    )
+
+    timer = Process.send_after(self(), :restart_container_stats_channel, delay)
+    %{state | container_stats_reconnect_timer: timer, container_stats_reconnect_delay: next_delay}
+  end
 
   defp schedule_health_check(state) do
     state = cancel_health_check(state)
@@ -2620,6 +3202,8 @@ defmodule Caudata.ServerWorker do
   end
 
   defp close_container_stats_channel(state) do
+    state = cancel_container_stats_reconnect_timer(state)
+
     if state.container_stats_channel_id && state.conn_ref do
       state.ssh_client.close_channel(state.conn_ref, state.container_stats_channel_id)
     end
@@ -2628,7 +3212,9 @@ defmodule Caudata.ServerWorker do
       state
       | container_stats_channel_id: nil,
         container_stats_buffer: "",
-        container_stats_mode: nil
+        container_stats_mode: nil,
+        container_stats_opened_at: nil,
+        container_stats_last_exit_status: nil
     }
   end
 
@@ -2674,23 +3260,29 @@ defmodule Caudata.ServerWorker do
 
   defp start_container_stats_streaming!(state) do
     if state.enable_metrics && state.conn_ref do
-      if state.container_stats_mode == :batch && state.container_stats_channel_id do
-        # Batch collector already covers every running container; no need to
-        # restart it on selection/list changes.
-        {:ok, state}
-      else
-        state = close_container_stats_channel(state)
+      cond do
+        state.container_stats_mode == :batch && state.container_stats_channel_id ->
+          # Batch collector already covers every running container; no need to
+          # restart it on selection/list changes.
+          {:ok, state}
 
-        case open_batch_stats_channel(state) do
-          {:ok, state} ->
-            {:ok, state}
+        state.batch_stats_unsupported ->
+          state = close_container_stats_channel(state)
+          start_legacy_container_stats_streaming!(state)
 
-          {:disconnect, state, reason} ->
-            {:disconnect, state, reason}
+        true ->
+          state = close_container_stats_channel(state)
 
-          :error ->
-            start_legacy_container_stats_streaming!(state)
-        end
+          case open_batch_stats_channel(state) do
+            {:ok, state} ->
+              {:ok, state}
+
+            {:disconnect, state, reason} ->
+              {:disconnect, state, reason}
+
+            :error ->
+              start_legacy_container_stats_streaming!(state)
+          end
       end
     else
       {:ok, state}
@@ -2701,6 +3293,8 @@ defmodule Caudata.ServerWorker do
   # containers (see Caudata.ContainerStats.batch_script/0). Falls back to the
   # legacy per-container `docker stats` collector when it cannot start.
   defp open_batch_stats_channel(state) do
+    state = cancel_container_stats_reconnect_timer(state)
+
     case state.ssh_client.open_channel(state.conn_ref) do
       {:ok, stats_channel_id} ->
         enabled_services = Map.get(state.profile, :enabled_services) || []
@@ -2720,7 +3314,9 @@ defmodule Caudata.ServerWorker do
                state
                | container_stats_channel_id: stats_channel_id,
                  container_stats_buffer: "",
-                 container_stats_mode: :batch
+                 container_stats_mode: :batch,
+                 container_stats_opened_at: System.monotonic_time(:millisecond),
+                 container_stats_last_exit_status: nil
              }}
 
           {:error, reason} ->
@@ -2747,7 +3343,10 @@ defmodule Caudata.ServerWorker do
 
   # Legacy fallback: `docker stats` stream for the currently active container only.
   defp start_legacy_container_stats_streaming!(state) do
-    if state.conn_ref && docker_container?(state.active_container_id) do
+    state = cancel_container_stats_reconnect_timer(state)
+
+    if state.conn_ref && docker_container?(state.active_container_id) &&
+         Map.has_key?(state.container_pids, state.active_container_id) do
       Logger.info("Starting container stats collector for #{state.active_container_id}...")
 
       case state.ssh_client.open_channel(state.conn_ref) do
@@ -2766,18 +3365,28 @@ defmodule Caudata.ServerWorker do
                  state
                  | container_stats_channel_id: stats_channel_id,
                    container_stats_buffer: "",
-                   container_stats_mode: :legacy
+                   container_stats_mode: :legacy,
+                   container_stats_opened_at: System.monotonic_time(:millisecond),
+                   container_stats_last_exit_status: nil
                }}
 
             {:error, reason} ->
               Logger.warning("Failed to exec container stats command: #{inspect(reason)}")
               state.ssh_client.close_channel(state.conn_ref, stats_channel_id)
-              maybe_fatal_disconnect(state, reason, "Failed to exec container stats")
+
+              case maybe_fatal_disconnect(state, reason, "Failed to exec container stats") do
+                {:ok, next_state} -> {:ok, schedule_container_stats_reconnect(next_state)}
+                other -> other
+              end
           end
 
         {:error, reason} ->
           Logger.warning("Failed to open channel for container stats: #{inspect(reason)}")
-          maybe_fatal_disconnect(state, reason, "Failed to open container stats channel")
+
+          case maybe_fatal_disconnect(state, reason, "Failed to open container stats channel") do
+            {:ok, next_state} -> {:ok, schedule_container_stats_reconnect(next_state)}
+            other -> other
+          end
       end
     else
       {:ok, state}

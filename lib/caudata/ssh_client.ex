@@ -52,6 +52,11 @@ defmodule Caudata.SSHClient do
               ssh_client.close_channel(conn_ref, temp_channel)
               :ok
 
+            {:error, {:open_error, _, _, _}} ->
+              # Server replied with SSH_MSG_CHANNEL_OPEN_FAILURE (e.g. MaxSessions),
+              # which proves the SSH connection itself is alive and responsive.
+              :ok
+
             {:error, reason} ->
               {:error, reason}
 

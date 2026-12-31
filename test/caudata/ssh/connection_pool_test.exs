@@ -437,4 +437,41 @@ defmodule Caudata.SSH.ConnectionPoolTest do
 
     GenServer.stop(pool)
   end
+
+  test "health check and acquire_channel keep connection alive on non-fatal {:open_error, ...}",
+       %{profile: profile} do
+    Mock
+    |> expect(:open_channel, 2, fn :busy_conn ->
+      {:error, {:open_error, 2, ~c"no more sessions", ~c""}}
+    end)
+    |> expect(:close, 1, fn :busy_conn -> :ok end)
+
+    {:ok, pool} =
+      ConnectionPool.start_link(
+        profile: profile,
+        ssh_client: Mock,
+        primary_conn: :busy_conn,
+        max_channels_per_conn: 5
+      )
+
+    # acquire_channel hitting MaxSessions must NOT close or purge :busy_conn
+    assert {:error, {:open_error, 2, ~c"no more sessions", ~c""}} =
+             ConnectionPool.acquire_channel(pool)
+
+    assert ConnectionPool.get_status(pool).connection_count == 1
+
+    # probe_connection treats {:open_error, ...} as alive (:ok)
+    assert :ok = Caudata.SSHClient.probe_connection(Mock, :busy_conn)
+
+    # Even if a :pool_health_check_result arrives with {:open_error, ...}, connection stays in pool
+    send(
+      pool,
+      {:pool_health_check_result, :busy_conn,
+       {:error, {:open_error, 2, ~c"no more sessions", ~c""}}}
+    )
+
+    assert ConnectionPool.get_status(pool).connection_count == 1
+
+    GenServer.stop(pool)
+  end
 end

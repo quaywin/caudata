@@ -2976,4 +2976,763 @@ defmodule Caudata.ServerWorkerTest do
 
     stop_supervised(ServerWorker)
   end
+
+  test "auto-restarts docker events channel on unexpected close and refreshes containers, but stops on exit status 127" do
+    profile =
+      Profile.new(%{
+        host_pattern: "events-restart-server",
+        host_name: "10.0.0.97",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.97", 22, _ -> {:ok, :conn_ev} end)
+    |> stub(:open_channel, fn :conn_ev ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"ev_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_ev, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") ->
+          send(test_pid, {:list_opened, chan})
+
+        String.contains?(cmd, "docker events") ->
+          send(test_pid, {:events_opened, chan})
+
+        true ->
+          :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: true, enable_metrics: false, events_reconnect_delay: 40}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+    send(worker_pid, {:ssh_cm, :conn_ev, {:closed, list_ch1}})
+    assert_receive {:events_opened, ev_ch1}, 1000
+    assert_receive {:status_updated, "events-restart-server", :connected}, 1000
+
+    # Simulate unexpected close (e.g. Docker daemon restart with exit status 1)
+    send(worker_pid, {:ssh_cm, :conn_ev, {:exit_status, ev_ch1, 1}})
+    send(worker_pid, {:ssh_cm, :conn_ev, {:closed, ev_ch1}})
+
+    # Events listener should reopen automatically AND trigger a container list refresh
+    assert_receive {:events_opened, ev_ch2}, 1000
+    assert ev_ch2 != ev_ch1
+    assert_receive {:list_opened, list_ch2}, 1000
+    send(worker_pid, {:ssh_cm, :conn_ev, {:closed, list_ch2}})
+
+    # Simulate exit status 127 (docker binary not installed): must NOT auto-restart
+    send(worker_pid, {:ssh_cm, :conn_ev, {:exit_status, ev_ch2, 127}})
+    send(worker_pid, {:ssh_cm, :conn_ev, {:closed, ev_ch2}})
+
+    refute_receive {:events_opened, _}, 250
+    assert :sys.get_state(worker_pid).events_channel_id == nil
+    assert :sys.get_state(worker_pid).events_reconnect_timer == nil
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "fetches crash logs when newly rebuilt container exits before refresh completes" do
+    profile =
+      Profile.new(%{
+        host_pattern: "crash-rebuild-server",
+        host_name: "10.0.0.98",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.98", 22, _ -> {:ok, :conn_crash} end)
+    |> stub(:open_channel, fn :conn_crash ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"crash_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_crash, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") ->
+          send(test_pid, {:list_opened, chan})
+
+        String.contains?(cmd, "docker events") ->
+          send(test_pid, {:events_opened, chan})
+
+        String.contains?(cmd, "docker logs") ->
+          send(test_pid, {:logs_opened, chan, cmd, self()})
+
+        true ->
+          :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: true, enable_metrics: false, log_debounce_delay: 0}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+
+    initial_ps =
+      "{\"ID\":\"c_old\",\"Names\":\"api\",\"Image\":\"app:v1\",\"Status\":\"Up 10m\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_crash, {:data, list_ch1, 0, initial_ps}})
+    send(worker_pid, {:ssh_cm, :conn_crash, {:closed, list_ch1}})
+    assert_receive {:events_opened, ev_ch}, 1000
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "c_old"})
+    assert_receive {:logs_opened, _old_log_ch, old_cmd, _}, 1000
+    assert old_cmd =~ "c_old"
+
+    # Rebuild: old destroyed, new starts and immediately crashes before docker ps finishes
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_crash,
+       {:data, ev_ch, 0,
+        "{\"status\":\"destroy\",\"id\":\"c_old\",\"Actor\":{\"Attributes\":{\"name\":\"api\"}}}\n"}}
+    )
+
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_crash,
+       {:data, ev_ch, 0,
+        "{\"status\":\"start\",\"id\":\"c_crashed\",\"Actor\":{\"Attributes\":{\"name\":\"api\"}}}\n"}}
+    )
+
+    assert_receive {:container_rebuilt, "crash-rebuild-server", "api", "c_old", "c_crashed"}, 1000
+    assert_receive {:list_opened, list_ch2}, 1000
+
+    crashed_ps =
+      "{\"ID\":\"c_crashed\",\"Names\":\"api\",\"Image\":\"app:v2\",\"Status\":\"Exited (1) 1 second ago\",\"State\":\"exited\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_crash, {:data, list_ch2, 0, crashed_ps}})
+    send(worker_pid, {:ssh_cm, :conn_crash, {:closed, list_ch2}})
+
+    # Even though c_crashed is already exited, ServerWorker must still fetch its crash logs once
+    assert_receive {:logs_opened, crash_log_ch, crash_cmd, _exec_pid}, 1000
+    assert crash_cmd =~ "c_crashed"
+
+    {:ok, cw_pid} =
+      Caudata.ServerSupervisor.lookup_container_worker("crash-rebuild-server", "c_crashed")
+
+    stream_pid = Caudata.ContainerWorker.get_stream_channel(cw_pid)
+    assert is_pid(stream_pid)
+
+    send(
+      stream_pid,
+      {:ssh_cm, :conn_crash,
+       {:data, crash_log_ch, 1, "2026-12-31T03:00:00.000000000Z FATAL: missing DB_URL\n"}}
+    )
+
+    send(stream_pid, {:ssh_cm, :conn_crash, {:eof, crash_log_ch}})
+    send(stream_pid, {:ssh_cm, :conn_crash, {:closed, crash_log_ch}})
+
+    Process.sleep(150)
+
+    snapshot = Caudata.LogStore.get_snapshot("crash-rebuild-server/c_crashed")
+    assert Enum.any?(snapshot, &(&1.message =~ "FATAL: missing DB_URL"))
+
+    # Stopped container must NOT schedule a reconnect after EOF
+    assert :sys.get_state(cw_pid).reconnect_timer == nil
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "coalesces burst docker start/restart events into a single refresh and retries non-fatal open_error without disconnecting" do
+    profile =
+      Profile.new(%{
+        host_pattern: "burst-refresh-server",
+        host_name: "10.0.0.99",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    open_attempts = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, 1, fn "10.0.0.99", 22, _ -> {:ok, :conn_burst} end)
+    |> stub(:open_channel, fn :conn_burst ->
+      :counters.add(open_attempts, 1, 1)
+      n = :counters.get(open_attempts, 1)
+
+      case n do
+        1 ->
+          {:ok, :list_init}
+
+        2 ->
+          {:ok, :events_ch}
+
+        3 ->
+          send(test_pid, :refresh_open_refused)
+          {:error, {:open_error, 2, ~c"no more sessions", ~c""}}
+
+        _ ->
+          send(test_pid, {:refresh_opened, :"list_#{n}"})
+          {:ok, :"list_#{n}"}
+      end
+    end)
+    |> stub(:exec, fn :conn_burst, chan, cmd ->
+      cond do
+        chan == :list_init -> send(test_pid, :init_list_exec)
+        chan == :events_ch -> send(test_pid, :events_exec)
+        String.contains?(cmd, "===DOCKER===") -> send(test_pid, {:refresh_exec, chan})
+        true -> :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_events: true,
+          enable_metrics: false,
+          event_refresh_debounce_delay: 50,
+          refresh_retry_delay: 40}}
+      )
+
+    assert_receive {:status_updated, "burst-refresh-server", :connecting}, 1000
+    assert_receive :init_list_exec, 1000
+    send(worker_pid, {:ssh_cm, :conn_burst, {:closed, :list_init}})
+    assert_receive :events_exec, 1000
+    assert_receive {:status_updated, "burst-refresh-server", :connected}, 1000
+
+    # Fire a burst of 4 start/restart events within the debounce window
+    burst =
+      Enum.map_join(1..3, "", fn i ->
+        "{\"status\":\"start\",\"id\":\"c#{i}\",\"Actor\":{\"Attributes\":{\"name\":\"svc-#{i}\"}}}\n"
+      end) <>
+        "{\"status\":\"restart\",\"id\":\"c1\",\"Actor\":{\"Attributes\":{\"name\":\"svc-1\"}}}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_burst, {:data, :events_ch, 0, burst}})
+
+    # First coalesced refresh hits non-fatal :open_error -> must NOT disconnect SSH
+    assert_receive :refresh_open_refused, 1000
+    refute_receive {:status_updated, "burst-refresh-server", :connecting}, 30
+    assert ServerWorker.get_status(worker_pid) == :connected
+
+    # Retry succeeds and runs a single coalesced refresh
+    assert_receive {:refresh_exec, retry_chan}, 1000
+    send(worker_pid, {:ssh_cm, :conn_burst, {:closed, retry_chan}})
+    refute_receive {:refresh_exec, _}, 150
+
+    assert ServerWorker.get_status(worker_pid) == :connected
+    stop_supervised(ServerWorker)
+  end
+
+  test "preserves active container tracking across intermediate refresh while absent and resumes when rebuilt container appears" do
+    profile =
+      Profile.new(%{
+        host_pattern: "gap-rebuild-server",
+        host_name: "10.0.0.100",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.100", 22, _ -> {:ok, :conn_gap} end)
+    |> stub(:open_channel, fn :conn_gap ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"gap_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_gap, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") -> send(test_pid, {:list_opened, chan})
+        String.contains?(cmd, "docker logs") -> send(test_pid, {:logs_opened, chan, cmd})
+        true -> :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: false, enable_metrics: false, log_debounce_delay: 0}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+
+    ps1 =
+      "{\"ID\":\"web_v1\",\"Names\":\"web\",\"Image\":\"web:1\",\"Status\":\"Up\",\"State\":\"running\"}\n" <>
+        "{\"ID\":\"db_1\",\"Names\":\"db\",\"Image\":\"pg\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_gap, {:data, list_ch1, 0, ps1}})
+    send(worker_pid, {:ssh_cm, :conn_gap, {:closed, list_ch1}})
+    assert_receive {:status_updated, "gap-rebuild-server", :connected}, 1000
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "web_v1"})
+    assert_receive {:logs_opened, _, cmd1}, 1000
+    assert cmd1 =~ "web_v1"
+
+    # Intermediate refresh while `web` is destroyed and still building (only `db` present)
+    GenServer.cast(worker_pid, :refresh_containers)
+    assert_receive {:list_opened, list_ch2}, 1000
+
+    ps_gap =
+      "{\"ID\":\"db_1\",\"Names\":\"db\",\"Image\":\"pg\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_gap, {:data, list_ch2, 0, ps_gap}})
+    send(worker_pid, {:ssh_cm, :conn_gap, {:closed, list_ch2}})
+    Process.sleep(30)
+
+    # Subsequent refresh once `web_v2` is up must still match by name and broadcast real old_id
+    GenServer.cast(worker_pid, :refresh_containers)
+    assert_receive {:list_opened, list_ch3}, 1000
+
+    ps_after =
+      "{\"ID\":\"web_v2\",\"Names\":\"web\",\"Image\":\"web:2\",\"Status\":\"Up\",\"State\":\"running\"}\n" <>
+        "{\"ID\":\"db_1\",\"Names\":\"db\",\"Image\":\"pg\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_gap, {:data, list_ch3, 0, ps_after}})
+    send(worker_pid, {:ssh_cm, :conn_gap, {:closed, list_ch3}})
+
+    assert_receive {:container_rebuilt, "gap-rebuild-server", "web", "web_v1", "web_v2"}, 1000
+    assert_receive {:logs_opened, _, cmd2}, 1000
+    assert cmd2 =~ "web_v2"
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "follows renamed redeployed container via Docker service labels on destroy-then-start and blue-green switchover" do
+    profile =
+      Profile.new(%{
+        host_pattern: "label-redeploy-server",
+        host_name: "10.0.0.101",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.101", 22, _ -> {:ok, :conn_lbl} end)
+    |> stub(:open_channel, fn :conn_lbl ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"lbl_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_lbl, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") -> send(test_pid, {:list_opened, chan})
+        String.contains?(cmd, "docker events") -> send(test_pid, {:events_opened, chan})
+        String.contains?(cmd, "docker logs") -> send(test_pid, {:logs_opened, chan, cmd})
+        true -> :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: true, enable_metrics: false, log_debounce_delay: 0}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+
+    ps1 =
+      "{\"ID\":\"app_1\",\"Names\":\"myapp-abc111\",\"Image\":\"app:1\",\"Status\":\"Up\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=prod,com.docker.compose.service=web\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:data, list_ch1, 0, ps1}})
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:closed, list_ch1}})
+    assert_receive {:events_opened, ev_ch}, 1000
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "app_1"})
+    assert_receive {:logs_opened, _, cmd1}, 1000
+    assert cmd1 =~ "app_1"
+
+    # Case 1: destroy old, then start new with different name but same compose labels
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_lbl,
+       {:data, ev_ch, 0,
+        "{\"status\":\"destroy\",\"id\":\"app_1\",\"Actor\":{\"Attributes\":{\"name\":\"myapp-abc111\",\"com.docker.compose.project\":\"prod\",\"com.docker.compose.service\":\"web\"}}}\n"}}
+    )
+
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_lbl,
+       {:data, ev_ch, 0,
+        "{\"status\":\"start\",\"id\":\"app_2\",\"Actor\":{\"Attributes\":{\"name\":\"myapp-def222\",\"com.docker.compose.project\":\"prod\",\"com.docker.compose.service\":\"web\"}}}\n"}}
+    )
+
+    assert_receive {:container_rebuilt, "label-redeploy-server", "myapp-def222", "app_1",
+                    "app_2"},
+                   1000
+
+    assert_receive {:list_opened, list_ch2}, 1000
+
+    ps2 =
+      "{\"ID\":\"app_2\",\"Names\":\"myapp-def222\",\"Image\":\"app:2\",\"Status\":\"Up\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=prod,com.docker.compose.service=web\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:data, list_ch2, 0, ps2}})
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:closed, list_ch2}})
+    assert_receive {:logs_opened, _, cmd2}, 1000
+    assert cmd2 =~ "app_2"
+
+    # Case 2: Blue-green redeploy — app_3 starts BEFORE app_2 is destroyed
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_lbl,
+       {:data, ev_ch, 0,
+        "{\"status\":\"start\",\"id\":\"app_3\",\"Actor\":{\"Attributes\":{\"name\":\"myapp-ghi333\",\"com.docker.compose.project\":\"prod\",\"com.docker.compose.service\":\"web\"}}}\n"}}
+    )
+
+    # While app_2 is still running, must NOT prematurely switch away
+    refute_receive {:container_rebuilt, "label-redeploy-server", "myapp-ghi333", _, _}, 50
+
+    assert_receive {:list_opened, list_ch3}, 1000
+
+    ps3 =
+      ps2 <>
+        "{\"ID\":\"app_3\",\"Names\":\"myapp-ghi333\",\"Image\":\"app:3\",\"Status\":\"Up\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=prod,com.docker.compose.service=web\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:data, list_ch3, 0, ps3}})
+    send(worker_pid, {:ssh_cm, :conn_lbl, {:closed, list_ch3}})
+
+    # Now old app_2 is destroyed -> blue-green switchover immediately transitions to running app_3
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_lbl,
+       {:data, ev_ch, 0,
+        "{\"status\":\"destroy\",\"id\":\"app_2\",\"Actor\":{\"Attributes\":{\"name\":\"myapp-def222\",\"com.docker.compose.project\":\"prod\",\"com.docker.compose.service\":\"web\"}}}\n"}}
+    )
+
+    assert_receive {:container_rebuilt, "label-redeploy-server", "myapp-ghi333", "app_2",
+                    "app_3"},
+                   1000
+
+    assert_receive {:logs_opened, _, cmd3}, 1000
+    assert cmd3 =~ "app_3"
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "does not hijack focus or clear sibling logs when compose scale > 1 replica restarts while active replica is exited" do
+    profile =
+      Profile.new(%{
+        host_pattern: "compose-scale-server",
+        host_name: "10.0.0.102",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, fn "10.0.0.102", 22, _ -> {:ok, :conn_scale} end)
+    |> stub(:open_channel, fn :conn_scale ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"scale_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_scale, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") -> send(test_pid, {:list_opened, chan})
+        String.contains?(cmd, "docker events") -> send(test_pid, {:events_opened, chan})
+        String.contains?(cmd, "docker logs") -> send(test_pid, {:logs_opened, chan, cmd})
+        true -> :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    sibling_source = "compose-scale-server/worker_2"
+    Caudata.LogStore.clear_logs(sibling_source)
+    Caudata.LogStore.append_logs(sibling_source, ["sibling existing log"])
+    :sys.get_state(Caudata.LogStore)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: true, enable_metrics: false, log_debounce_delay: 0}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+
+    ps =
+      "{\"ID\":\"worker_1\",\"Names\":\"proj-worker-1\",\"Image\":\"app:1\",\"Status\":\"Exited (1)\",\"State\":\"exited\",\"Labels\":\"com.docker.compose.project=proj,com.docker.compose.service=worker\"}\n" <>
+        "{\"ID\":\"worker_2\",\"Names\":\"proj-worker-2\",\"Image\":\"app:1\",\"Status\":\"Up\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=proj,com.docker.compose.service=worker\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_scale, {:data, list_ch1, 0, ps}})
+    send(worker_pid, {:ssh_cm, :conn_scale, {:closed, list_ch1}})
+    assert_receive {:events_opened, ev_ch}, 1000
+
+    # User is viewing the exited worker_1 replica
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "worker_1"})
+    assert_receive {:logs_opened, _, cmd1}, 1000
+    assert cmd1 =~ "worker_1"
+
+    # Sibling worker_2 emits a start event -> must NOT hijack focus off worker_1 or clear worker_2 logs
+    send(
+      worker_pid,
+      {:ssh_cm, :conn_scale,
+       {:data, ev_ch, 0,
+        "{\"status\":\"start\",\"id\":\"worker_2\",\"Actor\":{\"Attributes\":{\"name\":\"proj-worker-2\",\"com.docker.compose.project\":\"proj\",\"com.docker.compose.service\":\"worker\"}}}\n"}}
+    )
+
+    assert_receive {:list_opened, list_ch2}, 1000
+    send(worker_pid, {:ssh_cm, :conn_scale, {:data, list_ch2, 0, ps}})
+    send(worker_pid, {:ssh_cm, :conn_scale, {:closed, list_ch2}})
+
+    refute_receive {:container_rebuilt, "compose-scale-server", _, _, _}, 100
+    assert :sys.get_state(worker_pid).active_container_id == "worker_1"
+    assert length(Caudata.LogStore.get_snapshot(sibling_source)) == 1
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "health check keeps SSH connection alive when probe hits non-fatal {:open_error, ...}" do
+    profile =
+      Profile.new(%{
+        host_pattern: "hc-open-err-server",
+        host_name: "10.0.0.103",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+
+    Mock
+    |> expect(:connect, 1, fn "10.0.0.103", 22, _ -> {:ok, :conn_hc} end)
+    |> expect(:open_channel, fn :conn_hc ->
+      send(test_pid, :list_opened)
+      {:ok, :list_ch}
+    end)
+    |> expect(:exec, fn :conn_hc, :list_ch, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    Phoenix.PubSub.subscribe(Caudata.PubSub, "servers")
+
+    {:ok, worker_pid} =
+      start_supervised({ServerWorker, {profile, ssh_client: Mock, enable_events: false}})
+
+    assert_receive {:status_updated, "hc-open-err-server", :connecting}, 1000
+    assert_receive :list_opened, 1000
+    send(worker_pid, {:ssh_cm, :conn_hc, {:closed, :list_ch}})
+    assert_receive {:status_updated, "hc-open-err-server", :connected}, 1000
+
+    send(
+      worker_pid,
+      {:health_check_result, :conn_hc, {:error, {:open_error, 2, ~c"no more sessions", ~c""}}}
+    )
+
+    refute_receive {:status_updated, "hc-open-err-server", :connecting}, 100
+    assert ServerWorker.get_status(worker_pid) == :connected
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "auto-restarts metrics and batch container_stats channels on unexpected close and falls back to legacy stats when batch exits 0 immediately" do
+    profile =
+      Profile.new(%{
+        host_pattern: "telemetry-restart-server",
+        host_name: "10.0.0.104",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, 1, fn "10.0.0.104", 22, _ -> {:ok, :conn_tel} end)
+    |> stub(:open_channel, fn :conn_tel ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"tel_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_tel, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") ->
+          send(test_pid, {:list_opened, chan})
+
+        String.contains?(cmd, "caudata-batch-stats") ->
+          send(test_pid, {:batch_stats_opened, chan})
+
+        String.contains?(cmd, "docker stats") ->
+          send(test_pid, {:legacy_stats_opened, chan, cmd})
+
+        String.contains?(cmd, "METRICS:") ->
+          send(test_pid, {:metrics_opened, chan})
+
+        String.contains?(cmd, "docker logs") ->
+          send(test_pid, {:logs_opened, chan})
+
+        true ->
+          :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock,
+          enable_events: false,
+          enable_metrics: true,
+          log_debounce_delay: 0,
+          stats_debounce_delay: 0,
+          metrics_reconnect_delay: 40,
+          container_stats_reconnect_delay: 40}}
+      )
+
+    assert_receive {:list_opened, list_ch}, 1000
+
+    ps =
+      "{\"ID\":\"c_mac\",\"Names\":\"web\",\"Image\":\"nginx\",\"Status\":\"Up\",\"State\":\"running\"}\n"
+
+    send(worker_pid, {:ssh_cm, :conn_tel, {:data, list_ch, 0, ps}})
+    send(worker_pid, {:ssh_cm, :conn_tel, {:closed, list_ch}})
+
+    assert_receive {:metrics_opened, met_ch1}, 1000
+    assert_receive {:batch_stats_opened, batch_ch1}, 1000
+
+    :ok = GenServer.call(worker_pid, {:stream_container_logs, "c_mac"})
+    assert_receive {:logs_opened, _}, 1000
+
+    # 1. Metrics channel closes unexpectedly -> auto-restarts
+    send(worker_pid, {:ssh_cm, :conn_tel, {:closed, met_ch1}})
+    assert_receive {:metrics_opened, met_ch2}, 1000
+    assert met_ch2 != met_ch1
+
+    # 2. Batch stats channel closes with non-zero exit -> auto-restarts batch stats
+    send(worker_pid, {:ssh_cm, :conn_tel, {:exit_status, batch_ch1, 1}})
+    send(worker_pid, {:ssh_cm, :conn_tel, {:closed, batch_ch1}})
+    assert_receive {:batch_stats_opened, batch_ch2}, 1000
+    assert batch_ch2 != batch_ch1
+
+    # 3. Batch stats exits 0 immediately (e.g. macOS with no /sys/fs/cgroup) -> marks unsupported and falls back to legacy docker stats
+    send(worker_pid, {:ssh_cm, :conn_tel, {:exit_status, batch_ch2, 0}})
+    send(worker_pid, {:ssh_cm, :conn_tel, {:closed, batch_ch2}})
+    assert_receive {:legacy_stats_opened, _legacy_ch, legacy_cmd}, 1000
+    assert legacy_cmd =~ "c_mac"
+    assert :sys.get_state(worker_pid).batch_stats_unsupported == true
+
+    stop_supervised(ServerWorker)
+  end
+
+  test "refresh during idle grace period does not flip telemetry_paused early, and services_changed stays paused when idle" do
+    profile =
+      Profile.new(%{
+        host_pattern: "idle-grace-server",
+        host_name: "10.0.0.105",
+        user: "root",
+        port: 22
+      })
+
+    test_pid = self()
+    chan_counter = :counters.new(1, [])
+
+    Mock
+    |> expect(:connect, 1, fn "10.0.0.105", 22, _ -> {:ok, :conn_grace} end)
+    |> stub(:open_channel, fn :conn_grace ->
+      :counters.add(chan_counter, 1, 1)
+      {:ok, :"grace_ch_#{:counters.get(chan_counter, 1)}"}
+    end)
+    |> stub(:exec, fn :conn_grace, chan, cmd ->
+      cond do
+        String.contains?(cmd, "===DOCKER===") -> send(test_pid, {:list_opened, chan})
+        String.contains?(cmd, "METRICS:") -> send(test_pid, {:metrics_opened, chan})
+        String.contains?(cmd, "caudata-batch-stats") -> send(test_pid, {:stats_opened, chan})
+        true -> :ok
+      end
+
+      :ok
+    end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+    |> stub(:close, fn _conn -> :ok end)
+
+    {:ok, worker_pid} =
+      start_supervised(
+        {ServerWorker,
+         {profile,
+          ssh_client: Mock, enable_events: false, enable_metrics: true, stats_debounce_delay: 0}}
+      )
+
+    assert_receive {:list_opened, list_ch1}, 1000
+    send(worker_pid, {:ssh_cm, :conn_grace, {:closed, list_ch1}})
+    assert_receive {:metrics_opened, _}, 1000
+    assert_receive {:stats_opened, _}, 1000
+
+    # Switch away: inside 60s grace window (is_active: false, telemetry_paused: false)
+    ServerWorker.set_active(worker_pid, false)
+    Process.sleep(20)
+    assert :sys.get_state(worker_pid).telemetry_paused == false
+
+    # A refresh during the grace period must NOT prematurely flip telemetry_paused to true
+    GenServer.cast(worker_pid, :refresh_containers)
+    assert_receive {:list_opened, list_ch2}, 1000
+    send(worker_pid, {:ssh_cm, :conn_grace, {:closed, list_ch2}})
+    Process.sleep(20)
+    assert :sys.get_state(worker_pid).telemetry_paused == false
+
+    # Once actually idle, changing enabled_services must NOT reopen container stats
+    send(worker_pid, :enter_idle)
+    Process.sleep(20)
+    assert :sys.get_state(worker_pid).telemetry_paused == true
+
+    GenServer.cast(
+      worker_pid,
+      {:update_profile, %{profile | enabled_services: ["systemd:nginx.service"]}}
+    )
+
+    refute_receive {:stats_opened, _}, 100
+    assert :sys.get_state(worker_pid).container_stats_channel_id == nil
+
+    stop_supervised(ServerWorker)
+  end
 end

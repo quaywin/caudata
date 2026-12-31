@@ -580,6 +580,41 @@ defmodule Caudata.ShellTest do
       assert wait_until_dead(child_pid, 3_500)
       safe_close_port(port)
     end
+
+    test "wrap_supervised_sudo falls back to unprivileged sh with watchdog when sudo rejects password" do
+      tmp_dir =
+        Path.join(System.tmp_dir!(), "caudata-sudo-reject-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(tmp_dir)
+      on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+      fake_sudo = Path.join(tmp_dir, "sudo")
+      pid_file = Path.join(tmp_dir, "child.pid")
+      File.write!(fake_sudo, "#!/bin/sh\nexit 1\n")
+      File.chmod!(fake_sudo, 0o755)
+
+      env = [{~c"PATH", String.to_charlist("#{tmp_dir}:#{System.get_env("PATH")}")}]
+
+      # Short command succeeds via fallback sh -c
+      wrapped_short = Shell.wrap_supervised_sudo("printf 'unpriv-ok'", "wrong-sudo-pw")
+
+      port =
+        Port.open({:spawn_executable, System.find_executable("sh")}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          env: env,
+          args: ["-c", wrapped_short]
+        ])
+
+      assert {"unpriv-ok", 0} = collect_port_output(port, "", 3_000)
+
+      # Long-running command retains stdin-EOF watchdog in fallback mode
+      wrapped_long =
+        Shell.wrap_supervised_sudo("echo $$ > #{Shell.quote_arg(pid_file)}; sleep 30", "wrong-pw")
+
+      assert_killed_on_stdin_close(System.find_executable("sh"), wrapped_long, pid_file, env)
+    end
   end
 
   defp fake_nopass_sudo_env do

@@ -1741,4 +1741,203 @@ defmodule Caudata.UI.AppTest do
 
     assert next_state == state
   end
+
+  test "container_rebuilt exits visual select mode so incoming logs are not pinned" do
+    server_id = "test-server-rebuilt-visual"
+    old_id = "old-visual-id"
+    new_id = "new-visual-id"
+    name = "web-app"
+
+    Caudata.LogStore.clear_logs("#{server_id}/#{new_id}")
+    {:ok, state} = App.mount([])
+
+    state = %{
+      state
+      | selected_profile_id: server_id,
+        selected_container_id: old_id,
+        selected_container_name: name,
+        mode: :selecting,
+        visual_anchor: 1,
+        visual_cursor: 3,
+        logs_scroll_y: 5
+    }
+
+    assert {:noreply, updated} =
+             App.handle_info({:container_rebuilt, server_id, name, old_id, new_id}, state)
+
+    assert updated.selected_container_id == new_id
+    assert updated.mode == :browsing
+    assert updated.visual_anchor == nil
+    assert updated.visual_cursor == nil
+    assert updated.logs_scroll_y == :bottom
+    assert updated.logs_dirty == true
+  end
+
+  test "containers_updated reconciles selected_container_id when container name has a new ID" do
+    server_id = "test-server-reconcile"
+    {:ok, state} = App.mount([])
+
+    profile =
+      Caudata.Profile.new(%{
+        id: server_id,
+        host_pattern: server_id,
+        host_name: "local",
+        user: "",
+        port: 0,
+        is_local: true
+      })
+
+    state = %{
+      state
+      | profiles: [profile],
+        selected_profile_id: server_id,
+        selected_container_id: "old-id",
+        selected_container_name: "api"
+    }
+
+    updated_containers = [
+      %{id: "new-id", name: "api", image: "app:v2", status: "Up 2s", state: "running"}
+    ]
+
+    assert {:noreply, updated} =
+             App.handle_info({:containers_updated, server_id, updated_containers}, state)
+
+    assert updated.selected_container_id == "new-id"
+    assert updated.selected_container_name == "api"
+    assert updated.logs_dirty == true
+  end
+
+  test "docker_action_result for :remove clears deleted container and auto-selects next container" do
+    server_id = "test-server-remove-action"
+    {:ok, state} = App.mount([])
+
+    profile =
+      Caudata.Profile.new(%{
+        id: server_id,
+        host_pattern: server_id,
+        host_name: "local",
+        user: "",
+        port: 0,
+        is_local: true
+      })
+
+    containers = [
+      %{id: "c1", name: "api", image: "app", status: "Exited", state: "exited"},
+      %{id: "c2", name: "db", image: "postgres", status: "Up", state: "running"}
+    ]
+
+    state = %{
+      state
+      | profiles: [profile],
+        selected_profile_id: server_id,
+        selected_container_id: "c1",
+        selected_container_name: "api",
+        containers: %{server_id => containers}
+    }
+
+    assert {:noreply, updated} =
+             App.handle_info(
+               {:docker_action_result, server_id, "c1", "api", :remove, {:ok, "c1"}},
+               state
+             )
+
+    assert updated.selected_container_id == "c2"
+    assert updated.selected_container_name == "db"
+    assert Enum.map(updated.containers[server_id], & &1.id) == ["c2"]
+  end
+
+  test "ContainerInfo and LogsPane show rebuilding status and container name while selected container is absent" do
+    server_id = "test-server-absent-ui"
+    {:ok, state} = App.mount([])
+
+    profile =
+      Caudata.Profile.new(%{
+        id: server_id,
+        host_pattern: server_id,
+        host_name: "local",
+        user: "",
+        port: 0,
+        is_local: true
+      })
+
+    state = %{
+      state
+      | profiles: [profile],
+        selected_profile_id: server_id,
+        selected_container_id: "dead-64-char-hash",
+        selected_container_name: "my-rebuilding-app",
+        containers: %{server_id => []}
+    }
+
+    rect = %ExRatatui.Layout.Rect{x: 0, y: 0, width: 38, height: 6}
+    {info_widget, _} = Caudata.UI.Components.Sidebar.ContainerInfo.render(state, rect, [])
+
+    info_text =
+      info_widget.text
+      |> Enum.flat_map(& &1.spans)
+      |> Enum.map_join("", & &1.content)
+
+    assert info_text =~ "Rebuilding / Removed"
+    assert info_text =~ "my-rebuilding-app"
+
+    logs_rect = %ExRatatui.Layout.Rect{x: 38, y: 0, width: 80, height: 22}
+    {logs_block, _inner} = Caudata.UI.Components.LogsPane.render(state, logs_rect)
+    assert logs_block.title =~ "my-rebuilding-app"
+    refute logs_block.title =~ "dead-64-char-hash"
+  end
+
+  test "ContainerInfo displays Disconnected or Connecting when server is not connected even if selected_container_name is set" do
+    server_id = "test-server-disc-info"
+    {:ok, state} = App.mount([])
+
+    profile =
+      Caudata.Profile.new(%{
+        id: server_id,
+        host_pattern: server_id,
+        host_name: "10.0.0.5",
+        user: "root",
+        port: 22
+      })
+
+    base = %{
+      state
+      | profiles: [profile],
+        selected_profile_id: server_id,
+        selected_container_id: "c1",
+        selected_container_name: "my-app",
+        containers: %{server_id => []}
+    }
+
+    rect = %ExRatatui.Layout.Rect{x: 0, y: 0, width: 38, height: 6}
+
+    {disc_widget, _} =
+      Caudata.UI.Components.Sidebar.ContainerInfo.render(
+        %{base | statuses: %{server_id => :disconnected}},
+        rect,
+        []
+      )
+
+    disc_text =
+      disc_widget.text
+      |> Enum.flat_map(& &1.spans)
+      |> Enum.map_join("", & &1.content)
+
+    assert disc_text =~ "Disconnected"
+    refute disc_text =~ "Rebuilding / Removed"
+
+    {conn_widget, _} =
+      Caudata.UI.Components.Sidebar.ContainerInfo.render(
+        %{base | statuses: %{server_id => :connecting}},
+        rect,
+        []
+      )
+
+    conn_text =
+      conn_widget.text
+      |> Enum.flat_map(& &1.spans)
+      |> Enum.map_join("", & &1.content)
+
+    assert conn_text =~ "Connecting..."
+    refute conn_text =~ "Rebuilding / Removed"
+  end
 end

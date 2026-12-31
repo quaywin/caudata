@@ -911,4 +911,126 @@ defmodule Caudata.ContainerWorkerTest do
     assert Process.alive?(pid)
     stop_supervised(ContainerWorker)
   end
+
+  test "applies exponential backoff on rapid stream exits and resets after stable duration" do
+    container = %{
+      id: "container_backoff",
+      name: "my-nginx",
+      image: "nginx:latest",
+      status: "Up 1 hour",
+      state: "running"
+    }
+
+    Mock
+    |> stub(:open_channel, fn :dummy_conn -> {:ok, :chan} end)
+    |> stub(:exec, fn :dummy_conn, :chan, _cmd -> :ok end)
+    |> stub(:close_channel, fn _conn, _chan -> :ok end)
+
+    {:ok, pid} = start_supervised({ContainerWorker, {"my-server", container, [ssh_client: Mock]}})
+    assert :ok = ContainerWorker.start_streaming(pid, :dummy_conn)
+
+    # First rapid exit: schedules at 1000ms and doubles next reconnect_delay to 2000ms
+    stream1 = ContainerWorker.get_stream_channel(pid)
+    send(stream1, {:ssh_cm, :dummy_conn, {:exit_status, :chan, 1}})
+    Process.sleep(30)
+
+    state1 = :sys.get_state(pid)
+    assert state1.reconnect_delay == 2000
+    assert is_reference(state1.reconnect_timer)
+    remaining1 = Process.read_timer(state1.reconnect_timer)
+    assert is_integer(remaining1) and remaining1 <= 1000
+
+    # Trigger reconnect immediately and simulate a second rapid exit -> schedules at 2000ms, next becomes 4000ms
+    Process.cancel_timer(state1.reconnect_timer)
+    send(pid, :reconnect_stream)
+    Process.sleep(30)
+
+    stream2 = ContainerWorker.get_stream_channel(pid)
+    assert is_pid(stream2)
+    send(stream2, {:ssh_cm, :dummy_conn, {:exit_status, :chan, 1}})
+    Process.sleep(30)
+
+    state2 = :sys.get_state(pid)
+    assert state2.reconnect_delay == 4000
+    assert is_reference(state2.reconnect_timer)
+    remaining2 = Process.read_timer(state2.reconnect_timer)
+    assert is_integer(remaining2) and remaining2 > 1000 and remaining2 <= 2000
+
+    # Simulate a stable stream (> 10s open) then disconnect -> delay resets to 1000ms (next 2000ms)
+    Process.cancel_timer(state2.reconnect_timer)
+    send(pid, :reconnect_stream)
+    Process.sleep(30)
+
+    eleven_sec_ago =
+      System.monotonic_time() - System.convert_time_unit(11_000, :millisecond, :native)
+
+    :sys.replace_state(pid, &%{&1 | channel_opened_at: eleven_sec_ago})
+
+    stream3 = ContainerWorker.get_stream_channel(pid)
+    send(stream3, {:ssh_cm, :dummy_conn, {:eof, :chan}})
+    Process.sleep(30)
+
+    state3 = :sys.get_state(pid)
+    assert state3.reconnect_delay == 2000
+    remaining3 = Process.read_timer(state3.reconnect_timer)
+    assert is_integer(remaining3) and remaining3 <= 1000
+
+    stop_supervised(ContainerWorker)
+  end
+
+  test "empty stopped container fetches logs once, skips redundant fetches while stopped, and resets when running again" do
+    container = %{
+      id: "container_empty_stopped",
+      name: "silent-init",
+      image: "alpine:latest",
+      status: "Exited (0)",
+      state: "exited"
+    }
+
+    source_id = "my-server/container_empty_stopped"
+    LogStore.clear_logs(source_id)
+
+    test_pid = self()
+
+    Mock
+    |> expect(:open_channel, 1, fn :dummy_conn ->
+      send(test_pid, :opened_first)
+      {:ok, :chan_1}
+    end)
+    |> expect(:exec, 1, fn :dummy_conn, :chan_1, _cmd -> :ok end)
+    |> expect(:close_channel, 1, fn :dummy_conn, :chan_1 -> :ok end)
+    |> expect(:open_channel, 1, fn :dummy_conn ->
+      send(test_pid, :opened_after_running)
+      {:ok, :chan_2}
+    end)
+    |> expect(:exec, 1, fn :dummy_conn, :chan_2, _cmd -> :ok end)
+    |> expect(:close_channel, 1, fn :dummy_conn, :chan_2 -> :ok end)
+
+    {:ok, pid} = start_supervised({ContainerWorker, {"my-server", container, [ssh_client: Mock]}})
+
+    # First fetch runs and gets EOF with 0 log lines
+    assert :ok = ContainerWorker.start_streaming(pid, :dummy_conn)
+    assert_receive :opened_first, 1000
+    stream1 = ContainerWorker.get_stream_channel(pid)
+    send(stream1, {:ssh_cm, :dummy_conn, {:eof, :chan_1}})
+    send(stream1, {:ssh_cm, :dummy_conn, {:closed, :chan_1}})
+    Process.sleep(30)
+
+    assert :sys.get_state(pid).stopped_logs_fetched == true
+
+    # Second start_streaming while still exited with 0 logs must NOT open another SSH channel
+    assert :ok = ContainerWorker.start_streaming(pid, :dummy_conn)
+    refute_receive :opened_after_running, 100
+
+    # Once container transitions back to running, flag resets and streaming opens normally
+    ContainerWorker.update_container_info(pid, %{container | state: "running", status: "Up 1s"})
+    Process.sleep(20)
+    assert :sys.get_state(pid).stopped_logs_fetched == false
+
+    assert :ok = ContainerWorker.start_streaming(pid, :dummy_conn)
+    assert_receive :opened_after_running, 1000
+
+    assert :ok = ContainerWorker.stop_streaming(pid)
+    stop_supervised(ContainerWorker)
+  end
 end

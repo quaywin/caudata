@@ -104,6 +104,9 @@ defmodule Caudata.Shell do
           "elif command -v sudo >/dev/null 2>&1; then " <>
           "if sudo -n true 2>/dev/null; then " <>
           "exec sudo -n sh -c \"$_sup\" _ \"$_w\"; " <>
+          "elif printf '%s\\n' '#{escaped_password}' | sudo -S -p '' true 2>/dev/null; then " <>
+          "if sudo -n true 2>/dev/null; then " <>
+          "exec sudo -n sh -c \"$_sup\" _ \"$_w\"; " <>
           "elif [ \"$_w\" = \"1\" ]; then " <>
           "_d=$(mktemp -d 2>/dev/null || { _td=\"/tmp/.caudata-in-$$\"; umask 077; mkdir \"$_td\" 2>/dev/null && printf '%s' \"$_td\"; }); " <>
           "if [ -n \"$_d\" ] && (umask 077; mkfifo \"$_d/in\" 2>/dev/null); then " <>
@@ -118,6 +121,7 @@ defmodule Caudata.Shell do
           "trap - EXIT; kill \"$_fp\" 2>/dev/null; wait \"$_fp\" 2>/dev/null; exit \"$_rc\"; " <>
           "else [ -n \"$_d\" ] && rm -rf \"$_d\"; printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c \"$_sup\" _ 0; fi; " <>
           "else printf '%s\\n' '#{escaped_password}' | sudo -S -p '' sh -c \"$_sup\" _ 0; fi; " <>
+          "else exec sh -c \"$_sup\" _ \"$_w\"; fi; " <>
           "else exec sh -c \"$_sup\" _ \"$_w\"; fi"
       else
         "_w=0; if [ -p /dev/stdin ] || [ -S /dev/stdin ]; then _w=1; fi; " <>

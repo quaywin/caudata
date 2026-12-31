@@ -38,10 +38,46 @@ defmodule Caudata.UI.Components.Sidebar.ContainerInfo do
     container_info_lines =
       case selected_container do
         nil ->
-          [
-            Line.new([Span.new("  No active container")]),
-            Line.new([Span.new("  Select a container in Box 2")])
-          ]
+          server_status =
+            if selected_profile,
+              do: Map.get(Map.get(state, :statuses, %{}), selected_profile.id, :connected),
+              else: nil
+
+          case {server_status, Map.get(state, :selected_container_name)} do
+            {:disconnected, _} ->
+              [
+                Line.new([
+                  Span.new(" Status: ", style: %Style{fg: :dark_gray}),
+                  Span.new("Disconnected", style: %Style{fg: :red})
+                ])
+              ]
+
+            {:connecting, _} ->
+              [
+                Line.new([
+                  Span.new(" Status: ", style: %Style{fg: :dark_gray}),
+                  Span.new("Connecting...", style: %Style{fg: :yellow})
+                ])
+              ]
+
+            {_, name} when is_binary(name) and name != "" ->
+              [
+                Line.new([
+                  Span.new(" Status: ", style: %Style{fg: :dark_gray}),
+                  Span.new("Rebuilding / Removed", style: %Style{fg: :yellow})
+                ]),
+                Line.new([
+                  Span.new(" Target: ", style: %Style{fg: :dark_gray}),
+                  Span.new(name, style: %Style{fg: :white})
+                ])
+              ]
+
+            _ ->
+              [
+                Line.new([Span.new("  No active container")]),
+                Line.new([Span.new("  Select a container in Box 2")])
+              ]
+          end
 
         container ->
           is_running = Map.get(container, :state) == "running"

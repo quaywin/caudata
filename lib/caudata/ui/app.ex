@@ -722,9 +722,16 @@ defmodule Caudata.UI.App do
 
       {:containers_updated, server_id, containers} ->
         new_state = %{state | containers: Map.put(state.containers, server_id, containers)}
-        new_state = maybe_auto_select_container(new_state)
 
-        if server_id != state.selected_profile_id or Map.get(state, :logs_full_screen, false) do
+        new_state =
+          new_state
+          |> maybe_reconcile_selected_container(server_id)
+          |> maybe_auto_select_container()
+
+        switched? = new_state.selected_container_id != state.selected_container_id
+
+        if not switched? and
+             (server_id != state.selected_profile_id or Map.get(state, :logs_full_screen, false)) do
           {:noreply, new_state, render?: false}
         else
           {:noreply, new_state}
@@ -733,40 +740,17 @@ defmodule Caudata.UI.App do
       {:container_rebuilt, server_id, name, old_id, new_id} ->
         new_state =
           if state.selected_profile_id == server_id &&
-               (state.selected_container_id == old_id ||
+               ((not is_nil(old_id) and
+                   to_string(state.selected_container_id) == to_string(old_id)) ||
                   (state.selected_container_name == name && name != nil)) do
-            source_id = "#{server_id}/#{new_id}"
-
-            {initial_logs, win_meta} =
-              if Process.whereis(Caudata.LogStore) do
-                Caudata.LogStore.get_snapshot_window(
-                  Caudata.LogStore,
-                  source_id,
-                  state.logs_fetch_limit
-                )
-              else
-                {[], %{first_seq: nil, last_seq: nil, gen: nil, size: 0, drop_count: 0}}
-              end
-
-            new_state = %{
-              state
-              | selected_container_id: new_id,
-                selected_container_name: name,
-                logs: initial_logs,
-                logs_first_seq: win_meta.first_seq,
-                logs_last_seq: win_meta.last_seq,
-                logs_stream_gen: win_meta.gen,
-                logs_count: window_count(win_meta)
-            }
-
-            adjust_log_subscription(state, new_state)
+            transition_to_rebuilt_container(state, server_id, name, new_id)
           else
             state
           end
 
         {:noreply, new_state}
 
-      {:docker_action_result, _server_id, _container_id, container_name, action, res} ->
+      {:docker_action_result, server_id, container_id, container_name, action, res} ->
         case res do
           {:ok, output} ->
             if action == :inspect do
@@ -783,7 +767,47 @@ defmodule Caudata.UI.App do
             else
               action_str = String.capitalize(to_string(action))
               notif = "#{action_str} succeeded on #{container_name}"
-              {:noreply, %{state | notification: {notif, 30}}}
+
+              new_state =
+                if action == :remove and state.selected_profile_id == server_id and
+                     to_string(state.selected_container_id) == to_string(container_id) do
+                  remaining =
+                    state.containers
+                    |> Map.get(server_id, [])
+                    |> Enum.reject(&(to_string(&1.id) == to_string(container_id)))
+
+                  cleared = %{
+                    state
+                    | containers: Map.put(state.containers, server_id, remaining),
+                      selected_container_id: nil,
+                      selected_container_name: nil,
+                      logs: [],
+                      logs_first_seq: nil,
+                      logs_last_seq: nil,
+                      logs_stream_gen: nil,
+                      logs_count: 0,
+                      mode: if(state.mode == :selecting, do: :browsing, else: state.mode),
+                      visual_anchor: nil,
+                      visual_cursor: nil,
+                      notification: {notif, 30}
+                  }
+
+                  next = maybe_auto_select_container(cleared, state)
+
+                  if is_nil(next.selected_container_id) and
+                       Process.whereis(Caudata.ServerRegistry) do
+                    case Caudata.ServerSupervisor.lookup_worker(server_id) do
+                      {:ok, pid} -> Caudata.ServerWorker.clear_active_container(pid)
+                      _ -> :ok
+                    end
+                  end
+
+                  next
+                else
+                  %{state | notification: {notif, 30}}
+                end
+
+              {:noreply, new_state}
             end
 
           {:error, reason} ->
@@ -1080,7 +1104,99 @@ defmodule Caudata.UI.App do
     update_freeze_state(new_state)
   end
 
-  defp maybe_auto_select_container(state) do
+  defp transition_to_rebuilt_container(state, server_id, name, new_id) do
+    source_id = "#{server_id}/#{new_id}"
+
+    {initial_logs, win_meta} =
+      if Process.whereis(Caudata.LogStore) do
+        Caudata.LogStore.get_snapshot_window(
+          Caudata.LogStore,
+          source_id,
+          state.logs_fetch_limit
+        )
+      else
+        {[], %{first_seq: nil, last_seq: nil, gen: nil, size: 0, drop_count: 0}}
+      end
+
+    new_state = %{
+      state
+      | selected_container_id: new_id,
+        selected_container_name: name,
+        logs: initial_logs,
+        logs_first_seq: win_meta.first_seq,
+        logs_last_seq: win_meta.last_seq,
+        logs_stream_gen: win_meta.gen,
+        logs_count: window_count(win_meta),
+        mode: if(state.mode == :selecting, do: :browsing, else: state.mode),
+        visual_anchor: nil,
+        visual_cursor: nil,
+        loading_history: false,
+        loading_history_ticks: 0,
+        logs_len_before_history_load: 0,
+        buffer_sizes: Map.put(state.buffer_sizes, source_id, win_meta.size),
+        drop_counts: Map.put(state.drop_counts, source_id, win_meta.drop_count)
+    }
+
+    adjust_log_subscription(state, new_state)
+  end
+
+  defp maybe_reconcile_selected_container(state, server_id) do
+    if state.selected_profile_id == server_id and
+         not is_nil(state.selected_container_id) and
+         not is_nil(state.selected_container_name) do
+      profile = Enum.find(state.profiles, &(&1.id == server_id))
+      containers = Map.get(state.containers, server_id, [])
+      enabled_containers = Caudata.UI.ViewHelper.get_enabled_containers(profile, containers)
+
+      current_present? =
+        Enum.any?(
+          enabled_containers,
+          &(to_string(&1.id) == to_string(state.selected_container_id))
+        )
+
+      if current_present? do
+        state
+      else
+        case Enum.find(
+               enabled_containers,
+               &(to_string(&1.name) == to_string(state.selected_container_name))
+             ) do
+          nil ->
+            state
+
+          replacement ->
+            if Process.whereis(Caudata.ServerRegistry) do
+              case Caudata.ServerSupervisor.lookup_worker(server_id) do
+                {:ok, pid} ->
+                  Task.start(fn ->
+                    try do
+                      GenServer.call(pid, {:stream_container_logs, replacement.id}, 10_000)
+                    catch
+                      :exit, _ -> :ok
+                    end
+                  end)
+
+                _ ->
+                  :ok
+              end
+            end
+
+            transition_to_rebuilt_container(
+              state,
+              server_id,
+              to_string(replacement.name),
+              to_string(replacement.id)
+            )
+        end
+      end
+    else
+      state
+    end
+  end
+
+  defp maybe_auto_select_container(state, prev_state \\ nil) do
+    sub_from = prev_state || state
+
     if is_nil(state.selected_container_id) and state.selected_profile_id do
       profile = Enum.find(state.profiles, &(&1.id == state.selected_profile_id))
       containers = Map.get(state.containers, state.selected_profile_id, [])
@@ -1094,10 +1210,10 @@ defmodule Caudata.UI.App do
               state
             )
 
-          adjust_log_subscription(state, new_state)
+          adjust_log_subscription(sub_from, new_state)
 
         _ ->
-          state
+          if prev_state, do: adjust_log_subscription(sub_from, state), else: state
       end
     else
       state
